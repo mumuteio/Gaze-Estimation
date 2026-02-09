@@ -1,0 +1,1220 @@
+# 模块1：数据准备和预处理模块
+# 设置随机种子确保可重复性
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    # 使用确定性算法
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+# 检查设备
+def get_device():
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"使用设备: {device}")
+    return device
+# MPIIGaze数据集加载类
+import os
+import numpy as np
+import torch
+import random
+import matplotlib.pyplot as plt
+from torch.utils.data import Dataset, DataLoader, Subset
+from sklearn.model_selection import train_test_split
+import cv2
+from tqdm import tqdm
+class MPIIGazeDataset(Dataset):
+    def __init__(self, data_dir, transform=False, is_train=True, img_size=(64, 64), debug=False):
+        """
+        MPIIGaze数据集加载器
+
+        参数:
+            data_dir: 数据目录路径
+            transform: 是否应用数据增强
+            is_train: 是否为训练集
+            img_size: 调整图像尺寸
+            debug: 是否打印调试信息
+        """
+        self.data_dir = data_dir
+        self.transform = transform
+        self.is_train = is_train
+        self.img_size = img_size
+        self.debug = debug
+        self.samples = []
+        # 缓存已加载的样本，提高性能
+        self.cache = {}
+        # 加载所有样本
+        self._load_samples()
+        if not is_train and len(self.samples) < 1000:  # 限制预加载大小，避免内存问题
+            self._preload_samples()
+
+        # 打印样本统计信息
+        if self.debug:
+            self._print_statistics()
+
+    def _preload_samples(self):
+        """预加载样本到内存以加速访问"""
+        print("预加载样本到内存...")
+        for idx in tqdm(range(len(self.samples)), desc="预加载样本"):
+            sample = self.samples[idx]
+            image_path = sample['image_path']
+
+            if image_path not in self.cache:
+                try:
+                    # 读取图像文件
+                    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+                    if image is None:
+                        raise Exception(f"无法读取图像: {image_path}")
+
+                    # 调整图像大小
+                    image = cv2.resize(image, self.img_size)
+
+                    # 数据归一化
+                    if image.max() > 1.0:
+                        image = image.astype(np.float32) / 255.0
+                    else:
+                        image = image.astype(np.float32)
+
+                    # 存入缓存
+                    self.cache[image_path] = image
+
+                except Exception as e:
+                    print(f"预加载样本 {image_path} 时出错: {e}")
+    def _load_samples(self):
+        """加载所有眼睛图像样本和注视点标签"""
+        print(f"加载 MPIIGaze 数据...")
+
+        # 构建目录路径
+        original_dir = os.path.join(self.data_dir, "Original")
+        annotation_dir = os.path.join(self.data_dir, "Annotation Subset")
+
+        # 检查目录是否存在
+        if not os.path.exists(original_dir):
+            print(f"错误: Original目录不存在: {original_dir}")
+            return
+        if not os.path.exists(annotation_dir):
+            print(f"错误: Annotation Subset目录不存在: {annotation_dir}")
+            return
+
+        # 获取所有参与者ID (p00, p01, ...)
+        participant_folders = [f for f in os.listdir(original_dir)
+                               if os.path.isdir(os.path.join(original_dir, f))
+                               and f.startswith('p')]
+
+        # 遍历所有参与者文件夹
+        for person_id in tqdm(participant_folders, desc="加载参与者数据"):
+            # 参与者的数据目录
+            person_dir = os.path.join(original_dir, person_id)
+
+            # 查找对应的标注文件
+            annotation_file = os.path.join(annotation_dir, f"{person_id}.txt")
+
+            if not os.path.exists(annotation_file):
+                print(f"警告: 找不到参与者 {person_id} 的标注文件，跳过")
+                continue
+
+            # 读取标注数据
+            annotations = self._parse_annotations(annotation_file, person_id)
+            if not annotations:
+                continue
+
+            # 获取所有图像文件
+            image_files = []
+            for root, _, files in os.walk(person_dir):
+                for file in files:
+                    if file.endswith('.jpg') or file.endswith('.png'):
+                        image_files.append(os.path.join(root, file))
+
+            # 遍历所有图像文件
+            for image_path in image_files:
+                # 从路径中提取day部分
+                relative_path = os.path.relpath(image_path, person_dir)
+                day_id = relative_path.split(os.path.sep)[0]  # 第一级目录通常是day ID
+
+                # 查找对应的标注
+                if day_id in annotations:
+                    self.samples.append({
+                        'image_path': image_path,
+                        'gaze': annotations[day_id],
+                        'person_id': person_id
+                    })
+
+        print(f"加载了 {len(self.samples)} 个样本")
+    def _parse_annotations(self, annotation_file, person_id):
+        """解析标注文件"""
+        annotations = {}
+        try:
+            with open(annotation_file, 'r') as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) >= 16:  # 确保有足够的值
+                        # 解析图像ID
+                        img_id = parts[0]
+                        if '/' in img_id:
+                            day_id = img_id.split('/')[0]  # 提取day部分
+                        else:
+                            day_id = img_id.split('\\')[0]  # 处理Windows路径格式
+
+                        # 注视点坐标 - 关键修改：进行归一化
+                        gaze_x = float(parts[14])
+                        gaze_y = float(parts[15])
+
+                        # 假设原始坐标范围是在屏幕像素坐标系(例如0-1920, 0-1080)
+                        # 将其归一化到[-1, 1]范围
+                        # 这里需要知道数据集的实际范围来设置适当的归一化参数
+                        # 根据警告信息，估计范围大约在0-1000左右
+                        MAX_COORD = 1000.0  # 根据实际情况调整这个值
+
+                        # 先归一化到[0, 1]
+                        norm_gaze_x = gaze_x / MAX_COORD
+                        norm_gaze_y = gaze_y / MAX_COORD
+
+                        # 再转换到[-1, 1]
+                        norm_gaze_x = norm_gaze_x * 2 - 1
+                        norm_gaze_y = norm_gaze_y * 2 - 1
+
+                        # 确保范围在[-1, 1]内
+                        norm_gaze_x = max(-1.0, min(1.0, norm_gaze_x))
+                        norm_gaze_y = max(-1.0, min(1.0, norm_gaze_y))
+
+                        # 存储归一化后的标注
+                        annotations[day_id] = [norm_gaze_x, norm_gaze_y]
+                return annotations
+        except Exception as e:
+            print(f"错误: 无法解析标注文件 {annotation_file}: {e}")
+            return {}
+    def _print_statistics(self):
+        """打印样本统计信息"""
+        # 统计每个参与者的样本数
+        person_counts = {}
+        for sample in self.samples:
+            person_id = sample['person_id']
+            if person_id not in person_counts:
+                person_counts[person_id] = 0
+            person_counts[person_id] += 1
+
+        print("\n数据集统计信息:")
+        print(f"总样本数: {len(self.samples)}")
+        print(f"参与者数: {len(person_counts)}")
+        print("每个参与者的样本数:")
+        for person_id, count in sorted(person_counts.items()):
+            print(f"  {person_id}: {count}")
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        """获取指定索引的样本，优先使用缓存"""
+        sample = self.samples[idx]
+        image_path = sample['image_path']
+
+        # 尝试从缓存获取图像
+        if image_path in self.cache:
+            image = self.cache[image_path]
+        else:
+            # 如果缓存中没有，则加载图像
+            try:
+                # 读取图像文件
+                image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+                if image is None:
+                    raise Exception(f"无法读取图像: {image_path}")
+
+                # 调整图像大小
+                image = cv2.resize(image, self.img_size)
+
+                # 数据归一化
+                if image.max() > 1.0:
+                    image = image.astype(np.float32) / 255.0
+                else:
+                    image = image.astype(np.float32)
+
+                # 存入缓存以供将来使用
+                self.cache[image_path] = image
+                gaze = sample['gaze']
+                if np.any(np.abs(gaze) > 1.0):
+                    print(f"警告: 发现超出范围的视线值: {gaze}，将被裁剪到[-1,1]")
+                    gaze = np.clip(gaze, -1.0, 1.0)
+
+            except Exception as e:
+                print(f"错误: 无法加载样本 {idx} ({image_path}): {e}")
+                # 返回一个空白图像作为替代
+                image = np.zeros(self.img_size, dtype=np.float32)
+
+        # 数据增强（只对训练集应用）
+        if self.transform:
+            image = self._apply_transforms(image)
+
+        # 转换为PyTorch张量
+        image_tensor = torch.from_numpy(image).unsqueeze(0).to(torch.float32)  # 添加通道维度 [1, H, W]
+        gaze_tensor = torch.tensor(sample['gaze'], dtype=torch.float32)
+
+        return {
+            'image': image_tensor,
+            'gaze': gaze_tensor,
+            'person_id': sample['person_id']
+        }
+
+    def _apply_transforms(self, image):
+        """应用增强的数据增强"""
+        # 随机旋转 - 增加角度范围
+        if random.random() > 0.5:
+            angle = random.uniform(-15, 15)  # 增加角度范围
+            h, w = image.shape[:2]
+            M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+            image = cv2.warpAffine(image, M, (w, h))
+
+        # 随机水平翻转
+        if random.random() > 0.5:
+            image = cv2.flip(image, 1)
+
+        # 增强亮度和对比度调整
+        if random.random() > 0.5:
+            alpha = random.uniform(0.7, 1.3)  # 增加对比度范围
+            beta = random.uniform(-0.15, 0.15)  # 增加亮度范围
+            image = np.clip(alpha * image + beta, 0, 1)
+
+        # 随机添加噪声
+        if random.random() > 0.5:  # 增加概率
+            noise_level = random.uniform(0.02, 0.06)  # 随机噪声水平
+            noise = np.random.normal(0, noise_level, image.shape)
+            image = np.clip(image + noise, 0, 1)
+
+        # 随机模糊
+        if random.random() > 0.7:
+            kernel_size = random.choice([3, 5])
+            image = cv2.GaussianBlur(image, (kernel_size, kernel_size), 0)
+
+        # 随机裁剪和调整大小
+        if random.random() > 0.7:
+            h, w = image.shape[:2]
+            crop_ratio = random.uniform(0.85, 0.95)
+            crop_h, crop_w = int(h * crop_ratio), int(w * crop_ratio)
+            start_h = random.randint(0, h - crop_h)
+            start_w = random.randint(0, w - crop_w)
+            cropped = image[start_h:start_h + crop_h, start_w:start_w + crop_w]
+            image = cv2.resize(cropped, (w, h))
+
+        # 随机透视变换
+        if random.random() > 0.8:
+            h, w = image.shape[:2]
+            # 定义四个原始角点
+            pts1 = np.float32([[0, 0], [w, 0], [0, h], [w, h]])
+            # 随机扰动角点
+            offset = w * 0.05
+            pts2 = np.float32([
+                [random.uniform(0, offset), random.uniform(0, offset)],
+                [random.uniform(w - offset, w), random.uniform(0, offset)],
+                [random.uniform(0, offset), random.uniform(h - offset, h)],
+                [random.uniform(w - offset, w), random.uniform(h - offset, h)],
+            ])
+            # 计算透视变换矩阵
+            M = cv2.getPerspectiveTransform(pts1, pts2)
+            # 应用变换
+            image = cv2.warpPerspective(image, M, (w, h))
+
+        # 随机gamma变换
+        if random.random() > 0.7:
+            gamma = random.uniform(0.8, 1.2)
+            invGamma = 1.0 / gamma
+            table = np.array([((i / 255.0) ** invGamma) * 255 for i in range(256)]).astype("uint8")
+            image = np.clip(((image ** invGamma) * 255) / 255, 0, 1)
+
+        return image
+    def get_sample_by_person(self, person_id, count=5):
+        """获取指定参与者的几个样本"""
+        person_samples = [i for i, s in enumerate(self.samples) if s['person_id'] == person_id]
+        if not person_samples:
+            return []
+
+        # 随机选择样本
+        selected = random.sample(person_samples, min(count, len(person_samples)))
+        return [self[i] for i in selected]
+    def clear_cache(self):
+        """清除缓存，节省内存"""
+        self.cache = {}
+    def analyze_gaze_distribution(self):
+        """分析数据集中视线坐标的分布"""
+        all_gaze_x = []
+        all_gaze_y = []
+
+        for sample in self.samples:
+            gaze = sample['gaze']
+            all_gaze_x.append(gaze[0])
+            all_gaze_y.append(gaze[1])
+
+        gaze_x_array = np.array(all_gaze_x)
+        gaze_y_array = np.array(all_gaze_y)
+
+        stats = {
+            'x_min': float(np.min(gaze_x_array)),
+            'x_max': float(np.max(gaze_x_array)),
+            'x_mean': float(np.mean(gaze_x_array)),
+            'x_std': float(np.std(gaze_x_array)),
+            'y_min': float(np.min(gaze_y_array)),
+            'y_max': float(np.max(gaze_y_array)),
+            'y_mean': float(np.mean(gaze_y_array)),
+            'y_std': float(np.std(gaze_y_array))
+        }
+
+        print("\n视线坐标分布统计:")
+        print(f"X坐标 - 最小值: {stats['x_min']:.2f}, 最大值: {stats['x_max']:.2f}")
+        print(f"X坐标 - 平均值: {stats['x_mean']:.2f}, 标准差: {stats['x_std']:.2f}")
+        print(f"Y坐标 - 最小值: {stats['y_min']:.2f}, 最大值: {stats['y_max']:.2f}")
+        print(f"Y坐标 - 平均值: {stats['y_mean']:.2f}, 标准差: {stats['y_std']:.2f}")
+
+        return stats
+# 准备数据函数
+# 修改 BalancedBatchSampler 类
+class BalancedBatchSampler(torch.utils.data.Sampler):
+    def __init__(self, dataset, indices, batch_size):
+        self.dataset = dataset
+        self.indices = indices
+        self.batch_size = batch_size
+
+        # 按照person_id对样本分组
+        self.person_indices = {}
+        for idx in indices:
+            sample = dataset[idx]
+            person_id = sample['person_id']
+            if person_id not in self.person_indices:
+                self.person_indices[person_id] = []
+            self.person_indices[person_id].append(idx)
+
+        # 确保每个批次包含多个人的样本
+        self.batches = []
+        remaining = []
+
+        # 计算总样本数
+        total_samples = sum(len(indices) for indices in self.person_indices.values())
+
+        while total_samples >= batch_size:
+            # 从每个人中选择样本
+            batch = []
+            available_persons = list(self.person_indices.keys())
+
+            # 确保我们不会陷入无限循环
+            if not available_persons:
+                break
+
+            while len(batch) < batch_size and available_persons:
+                # 随机选择一个人
+                person_id = random.choice(available_persons)
+
+                # 如果这个人还有可用样本
+                if self.person_indices[person_id]:
+                    # 从当前人中选择一个样本
+                    idx = self.person_indices[person_id].pop()
+                    batch.append(idx)
+                    total_samples -= 1
+                else:
+                    # 从可用人员列表中删除
+                    available_persons.remove(person_id)
+
+            # 只有当我们有足够的样本时才添加批次
+            if len(batch) == batch_size:
+                self.batches.append(batch)
+            else:
+                # 将不完整批次的样本添加到剩余样本中
+                remaining.extend(batch)
+
+        # 处理剩余样本
+        # 将所有未使用的样本添加到剩余列表
+        for person_id, indices in self.person_indices.items():
+            remaining.extend(indices)
+
+        # 将剩余样本分成大小为batch_size的批次
+        for i in range(0, len(remaining), batch_size):
+            if i + batch_size <= len(remaining):
+                self.batches.append(remaining[i:i + batch_size])
+
+    def __iter__(self):
+        # 随机打乱批次顺序
+        random.shuffle(self.batches)
+        for batch in self.batches:
+            yield batch
+
+    def __len__(self):
+        return len(self.batches)
+# 在module1_data_preparation.py中，修改prepare_data函数
+def prepare_data(data_dir, batch_size=16, val_split=0.2, test_split=0.1, num_workers=0, debug=False):
+    """
+    使用简化的方式准备训练、验证和测试数据集
+    """
+    # 创建数据集
+    dataset = MPIIGazeDataset(data_dir, transform=False, debug=debug)
+
+    # 获取所有样本的索引
+    indices = list(range(len(dataset)))
+
+    # 划分训练、验证和测试集
+    train_indices, test_indices = train_test_split(indices, test_size=test_split, random_state=42)
+    train_indices, val_indices = train_test_split(train_indices, test_size=val_split / (1 - test_split),
+                                                  random_state=42)
+
+    # 创建子集
+    train_dataset = Subset(dataset, train_indices)
+    val_dataset = Subset(dataset, val_indices)
+    test_dataset = Subset(dataset, test_indices)
+
+    # 为训练集添加数据增强
+    train_dataset.dataset.transform = True
+
+    # 使用普通的DataLoader，不使用自定义采样器
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,  # 使用随机打乱代替自定义采样
+        num_workers=0,  # 不使用多进程
+        pin_memory=True
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True
+    )
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=True
+    )
+
+    print(f"训练集大小: {len(train_dataset)}")
+    print(f"验证集大小: {len(val_dataset)}")
+    print(f"测试集大小: {len(test_dataset)}")
+
+    return train_loader, val_loader, test_loader
+# 可视化样本函数
+def visualize_samples(dataset, num_samples=5, save_path=None, fig_size=(15, 3)):
+    """可视化数据集中的样本"""
+    if isinstance(dataset, Subset):
+        dataset_obj = dataset.dataset
+        indices = random.sample(range(len(dataset)), min(num_samples, len(dataset)))
+        indices = [dataset.indices[i] for i in indices]  # 转换为原始数据集的索引
+    else:
+        dataset_obj = dataset
+        indices = random.sample(range(len(dataset)), min(num_samples, len(dataset)))
+
+    plt.figure(figsize=(fig_size[0], fig_size[1] * num_samples))
+    for i, idx in enumerate(indices):
+        sample = dataset_obj[idx]
+        image = sample['image'].squeeze().numpy()
+        gaze = sample['gaze'].numpy()
+        person_id = sample['person_id']
+
+        plt.subplot(num_samples, 2, i * 2 + 1)
+        plt.imshow(image, cmap='gray')
+        plt.title(f"样本 {idx} ({person_id})")
+        plt.axis('off')
+
+        # 在眼睛图像上绘制注视点
+        plt.subplot(num_samples, 2, i * 2 + 2)
+        plt.imshow(image, cmap='gray')
+        # 注视点通常是归一化的坐标，需要转换为像素坐标
+        h, w = image.shape
+        gaze_x, gaze_y = int((gaze[0] + 1) * w / 2), int((gaze[1] + 1) * h / 2)
+        plt.scatter(gaze_x, gaze_y, c='red', s=50)
+        plt.title(f"注视点: ({gaze[0]:.2f}, {gaze[1]:.2f})")
+        plt.axis('off')
+
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path)
+        print(f"样本可视化已保存到 {save_path}")
+    plt.show()
+# 可视化模型预测结果
+def visualize_predictions(model, test_loader, device, num_samples=5, save_path=None):
+    """可视化模型预测结果，增加对NaN值的处理"""
+    model.eval()
+
+    # 随机选择批次
+    batch_idx = random.randint(0, len(test_loader) - 1)
+
+    # 获取数据
+    for i, batch in enumerate(test_loader):
+        if i == batch_idx:
+            images = batch['image'].to(device)
+            gazes = batch['gaze'].to(device)
+            person_ids = batch['person_id']
+
+            # 前向传播
+            with torch.no_grad():
+                outputs = model(images)
+
+            # 检查是否有NaN输出
+            if torch.isnan(outputs).any():
+                print("警告: 模型产生了NaN预测")
+                # 替换NaN为0
+                outputs = torch.where(torch.isnan(outputs), torch.zeros_like(outputs), outputs)
+
+            # 选择样本进行可视化
+            indices = random.sample(range(len(images)), min(num_samples, len(images)))
+
+            plt.figure(figsize=(15, 4 * num_samples))
+            for j, idx in enumerate(indices):
+                image = images[idx].squeeze().cpu().numpy()
+                true_gaze = gazes[idx].cpu().numpy()
+                pred_gaze = outputs[idx].cpu().numpy()
+                person_id = person_ids[idx]
+
+                # 检查NaN值
+                if np.isnan(pred_gaze).any():
+                    pred_gaze = np.zeros_like(true_gaze)
+                    print(f"警告: 样本 {idx} 的预测包含NaN，替换为0")
+
+                plt.subplot(num_samples, 2, j * 2 + 1)
+                plt.imshow(image, cmap='gray')
+                plt.title(f"样本 {idx} ({person_id})")
+                plt.axis('off')
+
+                plt.subplot(num_samples, 2, j * 2 + 2)
+                plt.imshow(image, cmap='gray')
+
+                # 转换注视点坐标为像素坐标
+                h, w = image.shape
+                true_x, true_y = int((true_gaze[0] + 1) * w / 2), int((true_gaze[1] + 1) * h / 2)
+                pred_x, pred_y = int((pred_gaze[0] + 1) * w / 2), int((pred_gaze[1] + 1) * h / 2)
+
+                # 绘制真实注视点和预测注视点
+                plt.scatter(true_x, true_y, c='green', s=50, label='真实')
+                plt.scatter(pred_x, pred_y, c='red', s=50, label='预测')
+
+                # 计算欧氏距离，处理可能的NaN
+                distance = np.nan_to_num(np.sqrt(((true_gaze - pred_gaze) ** 2).sum()))
+
+                plt.title(f"误差: {distance:.4f}")
+                plt.legend()
+                plt.axis('off')
+
+            plt.tight_layout()
+            if save_path:
+                plt.savefig(save_path)
+                print(f"预测可视化已保存到 {save_path}")
+            plt.show()
+            break
+# 数据预处理主函数
+def preprocess_dataset(data_dir, output_dir, img_size=(64, 64)):
+    """预处理MPIIGaze数据集并保存为标准格式"""
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 这里需要实现具体的预处理逻辑，根据原始MPIIGaze数据格式
+    # 例如：归一化、调整大小、标准化注视方向等
+
+    print(f"数据预处理完成，保存到 {output_dir}")
+# 了解标注文件的结构
+def inspect_dataset(data_dir):
+    """检查数据集结构并打印信息"""
+    print(f"检查数据集目录: {data_dir}")
+
+    # 检查顶层目录
+    if not os.path.exists(data_dir):
+        print(f"错误: 目录不存在: {data_dir}")
+        return
+
+    subdirs = [d for d in os.listdir(data_dir) if os.path.isdir(os.path.join(data_dir, d))]
+    print(f"发现子目录: {subdirs}")
+
+    # 检查Normalized目录
+    normalized_dir = os.path.join(data_dir, "Normalized")
+    if os.path.exists(normalized_dir):
+        participants = [d for d in os.listdir(normalized_dir)
+                        if os.path.isdir(os.path.join(normalized_dir, d))]
+        print(f"Normalized目录中的参与者: {participants[:5]}...")
+
+        # 检查第一个参与者的数据
+        if participants:
+            first_participant = participants[0]
+            p_dir = os.path.join(normalized_dir, first_participant)
+            files = os.listdir(p_dir)
+            print(f"参与者 {first_participant} 的文件: {files[:5]}...")
+
+            # 检查第一个mat文件
+            mat_files = [f for f in files if f.endswith('.mat')]
+            if mat_files:
+                first_mat = os.path.join(p_dir, mat_files[0])
+                try:
+                    import scipy.io as sio
+                    mat_data = sio.loadmat(first_mat)
+                    print(f"Mat文件 {mat_files[0]} 的键: {[k for k in mat_data.keys() if not k.startswith('__')]}")
+
+                    # 显示图像数据的形状
+                    for key in mat_data.keys():
+                        if not key.startswith('__'):
+                            value = mat_data[key]
+                            if isinstance(value, np.ndarray) and len(value.shape) >= 2:
+                                print(f"  键 '{key}' 的形状: {value.shape}")
+                except Exception as e:
+                    print(f"无法加载mat文件: {e}")
+
+    # 检查Annotation Subset目录
+    annotation_dir = os.path.join(data_dir, "Annotation Subset")
+    if os.path.exists(annotation_dir):
+        files = os.listdir(annotation_dir)
+        print(f"Annotation Subset目录中的文件: {files[:5]}...")
+
+        # 检查第一个标注文件
+        txt_files = [f for f in files if f.endswith('.txt')]
+        if txt_files:
+            first_txt = os.path.join(annotation_dir, txt_files[0])
+            try:
+                with open(first_txt, 'r') as f:
+                    lines = f.readlines()[:5]
+                print(f"标注文件 {txt_files[0]} 的前几行:")
+                for line in lines:
+                    print(f"  {line.strip()}")
+            except Exception as e:
+                print(f"无法读取标注文件: {e}")
+def explore_annotation_file(annotation_file):
+    """探索标注文件的结构"""
+    print(f"分析标注文件: {annotation_file}")
+
+    try:
+        with open(annotation_file, 'r') as f:
+            lines = f.readlines()
+
+        print(f"总行数: {len(lines)}")
+        print(f"前3行示例:")
+        for i, line in enumerate(lines[:3]):
+            parts = line.strip().split()
+            print(f"行 {i + 1}: {line.strip()}")
+            print(f"  分割后的值 ({len(parts)}个):")
+            for j, part in enumerate(parts):
+                print(f"    [{j}]: {part}")
+    except Exception as e:
+        print(f"无法读取标注文件: {e}")
+def debug_mat_file(mat_file_path):
+    """
+    深入分析.mat文件结构，打印每个层级的信息
+
+    参数:
+        mat_file_path: .mat文件路径
+    """
+    import scipy.io as sio
+
+    try:
+        # 加载mat文件
+        print(f"\n分析.mat文件: {mat_file_path}")
+        mat_data = sio.loadmat(mat_file_path)
+
+        # 打印顶层键
+        print(f"顶层键: {[k for k in mat_data.keys() if not k.startswith('__')]}")
+
+        # 如果包含data键
+        if 'data' in mat_data:
+            data = mat_data['data']
+            print(f"data的类型: {type(data)}")
+            print(f"data的形状: {data.shape}")
+
+            # 检查data是否是结构化数组
+            if hasattr(data.dtype, 'names') and data.dtype.names is not None:
+                print(f"data的字段: {data.dtype.names}")
+
+                # 检查left字段
+                if 'left' in data.dtype.names:
+                    left_data = data['left'][0, 0]
+                    print(f"left_data的类型: {type(left_data)}")
+
+                    # 检查left_data是否是结构化数组
+                    if hasattr(left_data.dtype, 'names') and left_data.dtype.names is not None:
+                        print(f"left_data的字段: {left_data.dtype.names}")
+
+                        # 检查image字段
+                        if 'image' in left_data.dtype.names:
+                            image = left_data['image'][0, 0]
+                            print(f"image的类型: {type(image)}")
+                            print(f"image的形状: {image.shape}")
+                            print(f"image的数据类型: {image.dtype}")
+
+                        # 检查gaze字段
+                        if 'gaze' in left_data.dtype.names:
+                            gaze = left_data['gaze'][0, 0]
+                            print(f"gaze的类型: {type(gaze)}")
+                            print(f"gaze的形状: {gaze.shape}")
+                            print(f"gaze的数据类型: {gaze.dtype}")
+
+    except Exception as e:
+        print(f"分析.mat文件时出错: {e}")
+# 使用示例
+def debug_dataset_sample_files(data_dir, num_samples=3):
+    """
+    调试数据集中的几个样本文件
+
+    参数:
+        data_dir: 数据目录
+        num_samples: 要分析的样本数量
+    """
+    import os
+    import random
+
+    # 构建Normalized目录路径
+    normalized_dir = os.path.join(data_dir, "Normalized")
+
+    if not os.path.exists(normalized_dir):
+        print(f"错误: Normalized目录不存在: {normalized_dir}")
+        return
+
+    # 获取所有参与者文件夹
+    participant_folders = [f for f in os.listdir(normalized_dir)
+                           if os.path.isdir(os.path.join(normalized_dir, f))
+                           and f.startswith('p')]
+
+    if not participant_folders:
+        print("未找到参与者文件夹")
+        return
+
+    # 随机选择参与者
+    selected_participant = random.choice(participant_folders)
+    participant_dir = os.path.join(normalized_dir, selected_participant)
+
+    # 获取参与者的mat文件
+    mat_files = [f for f in os.listdir(participant_dir) if f.endswith('.mat')]
+
+    if not mat_files:
+        print(f"参与者 {selected_participant} 文件夹中没有.mat文件")
+        return
+
+    # 随机选择样本进行分析
+    selected_files = random.sample(mat_files, min(num_samples, len(mat_files)))
+
+    for mat_file in selected_files:
+        mat_file_path = os.path.join(participant_dir, mat_file)
+        debug_mat_file(mat_file_path)
+# 主函数
+def analyze_dataset_structure(data_dir):
+    """分析数据集结构并打印详细信息"""
+    print(f"分析数据集目录: {data_dir}")
+
+    # 检查主要目录
+    subdirs = [d for d in os.listdir(data_dir) if os.path.isdir(os.path.join(data_dir, d))]
+    print(f"找到的主要子目录: {subdirs}")
+
+    # 检查Original目录
+    original_dir = os.path.join(data_dir, "Original")
+    if os.path.exists(original_dir):
+        # 获取参与者ID
+        participants = [d for d in os.listdir(original_dir)
+                        if os.path.isdir(os.path.join(original_dir, d))]
+        print(f"Original目录中找到 {len(participants)} 个参与者")
+        print(f"参与者示例: {participants[:5]}...")
+
+        # 检查第一个参与者的目录结构
+        if participants:
+            first_participant = os.path.join(original_dir, participants[0])
+            days = [d for d in os.listdir(first_participant)
+                    if os.path.isdir(os.path.join(first_participant, d))]
+            print(f"参与者 {participants[0]} 有 {len(days)} 个日期子目录")
+            print(f"日期子目录示例: {days[:5]}...")
+
+            # 检查图像文件
+            if days:
+                first_day = os.path.join(first_participant, days[0])
+                image_files = []
+                for root, _, files in os.walk(first_day):
+                    image_files.extend([os.path.join(root, f) for f in files
+                                        if f.endswith('.jpg') or f.endswith('.png')])
+
+                print(f"日期 {days[0]} 中有 {len(image_files)} 个图像文件")
+                if image_files:
+                    print(f"图像文件示例: {[os.path.basename(f) for f in image_files[:5]]}...")
+
+    # 检查Annotation目录
+    annotation_dir = os.path.join(data_dir, "Annotation Subset")
+    if os.path.exists(annotation_dir):
+        annotation_files = [f for f in os.listdir(annotation_dir) if f.endswith('.txt')]
+        print(f"在Annotation Subset目录中找到 {len(annotation_files)} 个标注文件")
+        print(f"标注文件示例: {annotation_files[:5]}...")
+
+        # 分析第一个标注文件
+        if annotation_files:
+            first_annotation = os.path.join(annotation_dir, annotation_files[0])
+            print(f"\n分析第一个标注文件: {os.path.basename(first_annotation)}")
+            try:
+                with open(first_annotation, 'r') as f:
+                    lines = f.readlines()
+                print(f"文件包含 {len(lines)} 行标注")
+                print(f"前3行示例:")
+                for i, line in enumerate(lines[:3]):
+                    print(f"  行 {i + 1}: {line.strip()}")
+                    parts = line.strip().split()
+                    print(f"    共 {len(parts)} 个字段")
+
+                    # 假设最后两个字段是注视点坐标
+                    if len(parts) >= 16:
+                        print(f"    图像ID: {parts[0]}")
+                        print(f"    注视点坐标: x={parts[14]}, y={parts[15]}")
+            except Exception as e:
+                print(f"分析标注文件时出错: {e}")
+def validate_dataset_paths(dataset):
+    """验证数据集中的图像路径是否存在"""
+    valid_paths = 0
+    invalid_paths = []
+
+    print(f"\n验证数据集中的图像路径...")
+    for i, sample in enumerate(tqdm(dataset.samples)):
+        image_path = sample['image_path']
+        if os.path.exists(image_path):
+            valid_paths += 1
+        else:
+            invalid_paths.append(image_path)
+
+    print(f"有效路径: {valid_paths}/{len(dataset.samples)} ({valid_paths / len(dataset.samples) * 100:.2f}%)")
+    if invalid_paths:
+        print(f"发现 {len(invalid_paths)} 个无效路径")
+        print(f"前5个无效路径示例:")
+        for path in invalid_paths[:5]:
+            print(f"  {path}")
+    else:
+        print("所有图像路径有效!")
+
+    return valid_paths, invalid_paths
+def analyze_image_quality(dataset, num_samples=50):
+    """分析数据集中图像的质量"""
+    print(f"\n分析 {num_samples} 个随机样本的图像质量...")
+
+    # 随机选择样本
+    indices = np.random.choice(len(dataset), min(num_samples, len(dataset)), replace=False)
+
+    # 图像质量指标
+    image_sizes = []
+    brightness_values = []
+    contrast_values = []
+    blur_scores = []
+
+    for idx in tqdm(indices):
+        sample = dataset[idx]
+        image_path = dataset.samples[idx]['image_path']
+
+        # 读取原始图像
+        try:
+            image = cv2.imread(image_path)
+            if image is None:
+                print(f"警告: 无法读取图像 {image_path}")
+                continue
+
+            # 图像尺寸
+            h, w = image.shape[:2]
+            image_sizes.append((w, h))
+
+            # 转换为灰度图像进行分析
+            if len(image.shape) > 2:
+                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = image
+
+            # 亮度 (平均像素值)
+            brightness = np.mean(gray)
+            brightness_values.append(brightness)
+
+            # 对比度 (像素值的标准差)
+            contrast = np.std(gray)
+            contrast_values.append(contrast)
+
+            # 模糊度分数 (拉普拉斯变换的方差)
+            laplacian = cv2.Laplacian(gray, cv2.CV_64F)
+            blur_score = np.var(laplacian)
+            blur_scores.append(blur_score)
+
+        except Exception as e:
+            print(f"分析图像 {image_path} 时出错: {e}")
+
+    # 汇总结果
+    print("\n图像质量分析结果:")
+    if image_sizes:
+        widths, heights = zip(*image_sizes)
+        print(f"图像尺寸 - 平均宽度: {np.mean(widths):.1f}px, 平均高度: {np.mean(heights):.1f}px")
+        print(f"图像尺寸 - 最小: {min(widths)}x{min(heights)}px, 最大: {max(widths)}x{max(heights)}px")
+
+    if brightness_values:
+        print(f"亮度 - 平均值: {np.mean(brightness_values):.1f}, 标准差: {np.std(brightness_values):.1f}")
+        print(f"亮度 - 最小值: {min(brightness_values):.1f}, 最大值: {max(brightness_values):.1f}")
+
+    if contrast_values:
+        print(f"对比度 - 平均值: {np.mean(contrast_values):.1f}, 标准差: {np.std(contrast_values):.1f}")
+
+    if blur_scores:
+        print(f"清晰度 - 平均值: {np.mean(blur_scores):.1f}, 标准差: {np.std(blur_scores):.1f}")
+        print(f"清晰度 - 较低值表示更模糊的图像")
+
+    # 可视化分布
+    if len(brightness_values) > 0 and len(contrast_values) > 0:
+        plt.figure(figsize=(15, 10))
+
+        # 亮度分布
+        plt.subplot(2, 2, 1)
+        plt.hist(brightness_values, bins=20, alpha=0.7, color='blue')
+        plt.title('亮度分布')
+        plt.xlabel('亮度值')
+        plt.ylabel('样本数量')
+
+        # 对比度分布
+        plt.subplot(2, 2, 2)
+        plt.hist(contrast_values, bins=20, alpha=0.7, color='green')
+        plt.title('对比度分布')
+        plt.xlabel('对比度值')
+        plt.ylabel('样本数量')
+
+        # 清晰度分布
+        plt.subplot(2, 2, 3)
+        plt.hist(blur_scores, bins=20, alpha=0.7, color='red')
+        plt.title('清晰度分布')
+        plt.xlabel('清晰度分数')
+        plt.ylabel('样本数量')
+
+        # 亮度-对比度散点图
+        plt.subplot(2, 2, 4)
+        plt.scatter(brightness_values, contrast_values, alpha=0.7, color='purple')
+        plt.title('亮度 vs 对比度')
+        plt.xlabel('亮度值')
+        plt.ylabel('对比度值')
+
+        plt.tight_layout()
+        plt.savefig('image_quality_analysis.png', dpi=300)
+        plt.show()
+
+    return {
+        'image_sizes': image_sizes,
+        'brightness': brightness_values,
+        'contrast': contrast_values,
+        'blur_scores': blur_scores
+    }
+def analyze_gaze_distribution(dataset):
+    """分析数据集中注视点的分布"""
+    print(f"\n分析注视点分布...")
+
+    gaze_x = []
+    gaze_y = []
+
+    for sample in tqdm(dataset.samples):
+        gaze = sample['gaze']
+        gaze_x.append(gaze[0])
+        gaze_y.append(gaze[1])
+
+    # 统计信息
+    gaze_x = np.array(gaze_x)
+    gaze_y = np.array(gaze_y)
+
+    print("\n注视点坐标统计:")
+    print(f"X坐标 - 平均值: {np.mean(gaze_x):.4f}, 标准差: {np.std(gaze_x):.4f}")
+    print(f"X坐标 - 最小值: {np.min(gaze_x):.4f}, 最大值: {np.max(gaze_x):.4f}")
+    print(f"Y坐标 - 平均值: {np.mean(gaze_y):.4f}, 标准差: {np.std(gaze_y):.4f}")
+    print(f"Y坐标 - 最小值: {np.min(gaze_y):.4f}, 最大值: {np.max(gaze_y):.4f}")
+
+    # 可视化分布
+    plt.figure(figsize=(15, 10))
+
+    # 散点图
+    plt.subplot(2, 2, 1)
+    plt.scatter(gaze_x, gaze_y, alpha=0.1, s=1)
+    plt.title('注视点分布')
+    plt.xlabel('X坐标')
+    plt.ylabel('Y坐标')
+    plt.grid(True, linestyle='--', alpha=0.7)
+
+    # 添加热力图
+    plt.subplot(2, 2, 2)
+    heatmap, xedges, yedges = np.histogram2d(gaze_x, gaze_y, bins=50)
+    extent = [xedges[0], xedges[-1], yedges[0], yedges[-1]]
+    plt.imshow(heatmap.T, extent=extent, origin='lower', cmap='hot')
+    plt.colorbar(label='样本数量')
+    plt.title('注视点热力图')
+    plt.xlabel('X坐标')
+    plt.ylabel('Y坐标')
+
+    # X坐标直方图
+    plt.subplot(2, 2, 3)
+    plt.hist(gaze_x, bins=50, alpha=0.7, color='blue')
+    plt.title('X坐标分布')
+    plt.xlabel('X坐标值')
+    plt.ylabel('样本数量')
+    plt.grid(True, linestyle='--', alpha=0.7)
+
+    # Y坐标直方图
+    plt.subplot(2, 2, 4)
+    plt.hist(gaze_y, bins=50, alpha=0.7, color='green')
+    plt.title('Y坐标分布')
+    plt.xlabel('Y坐标值')
+    plt.ylabel('样本数量')
+    plt.grid(True, linestyle='--', alpha=0.7)
+
+    plt.tight_layout()
+    plt.savefig('gaze_distribution_analysis.png', dpi=300)
+    plt.show()
+
+    return {
+        'gaze_x': gaze_x,
+        'gaze_y': gaze_y
+    }
+def analyze_person_distribution(dataset):
+    """分析数据集中的人员分布"""
+    print(f"\n分析人员分布...")
+
+    person_counts = {}
+    for sample in dataset.samples:
+        person_id = sample['person_id']
+        if person_id not in person_counts:
+            person_counts[person_id] = 0
+        person_counts[person_id] += 1
+
+    # 排序并打印
+    sorted_counts = sorted(person_counts.items(), key=lambda x: x[0])
+
+    print(f"数据集中共有 {len(sorted_counts)} 个不同的参与者")
+    print("\n每个参与者的样本数量:")
+    for person_id, count in sorted_counts:
+        print(f"  {person_id}: {count} 样本")
+
+    # 可视化分布
+    persons = [p[0] for p in sorted_counts]
+    counts = [p[1] for p in sorted_counts]
+
+    plt.figure(figsize=(14, 6))
+    plt.bar(persons, counts)
+    plt.title('参与者样本分布')
+    plt.xlabel('参与者ID')
+    plt.ylabel('样本数量')
+    plt.xticks(rotation=90)
+    plt.grid(True, axis='y', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig('person_distribution.png', dpi=300)
+    plt.show()
+
+    return person_counts
+def convert_to_colormap(dataset, idx, colormap=cv2.COLORMAP_JET):
+    """将灰度眼睛图像转换为彩色图像，用于更好的可视化效果"""
+    sample = dataset[idx]
+    image = sample['image'].squeeze().numpy()
+
+    # 归一化到0-255
+    image_uint8 = (image * 255).astype(np.uint8)
+
+    # 应用颜色映射
+    colormap_image = cv2.applyColorMap(image_uint8, colormap)
+
+    # 转换BGR到RGB
+    colormap_rgb = cv2.cvtColor(colormap_image, cv2.COLOR_BGR2RGB)
+
+    return colormap_rgb, sample['gaze'].numpy()
+def augment_and_visualize(dataset, idx, num_augmentations=5):
+    """对样本应用多种数据增强并可视化"""
+    if not hasattr(dataset, '_apply_transforms'):
+        print("数据集对象没有实现 _apply_transforms 方法，无法进行可视化")
+        return
+
+    # 获取原始样本
+    original_sample = dataset[idx]
+    original_image = original_sample['image'].squeeze().numpy()
+    gaze = original_sample['gaze'].numpy()
+
+    # 存储原始变换状态
+    original_transform = dataset.transform
+
+    # 临时启用变换
+    dataset.transform = True
+
+    # 生成多个增强版本
+    augmented_images = []
+    for i in range(num_augmentations):
+        # 获取图像的副本
+        image_copy = original_image.copy()
+
+        # 应用增强
+        augmented = dataset._apply_transforms(image_copy)
+        augmented_images.append(augmented)
+
+    # 恢复原始状态
+    dataset.transform = original_transform
+
+    # 可视化
+    plt.figure(figsize=(15, 3 * (num_augmentations + 1)))
+
+    # 显示原始图像
+    plt.subplot(num_augmentations + 1, 2, 1)
+    plt.imshow(original_image, cmap='gray')
+    plt.title("原始图像")
+    plt.axis('off')
+
+    plt.subplot(num_augmentations + 1, 2, 2)
+    plt.imshow(original_image, cmap='gray')
+    h, w = original_image.shape
+    gaze_x, gaze_y = int((gaze[0] + 1) * w / 2), int((gaze[1] + 1) * h / 2)
+    plt.scatter(gaze_x, gaze_y, c='red', s=50)
+    plt.title(f"原始注视点: ({gaze[0]:.2f}, {gaze[1]:.2f})")
+    plt.axis('off')
+
+    # 显示增强图像
+    for i, aug_image in enumerate(augmented_images):
+        plt.subplot(num_augmentations + 1, 2, (i + 1) * 2 + 1)
+        plt.imshow(aug_image, cmap='gray')
+        plt.title(f"增强版本 {i + 1}")
+        plt.axis('off')
+
+        plt.subplot(num_augmentations + 1, 2, (i + 1) * 2 + 2)
+        plt.imshow(aug_image, cmap='gray')
+        gaze_x, gaze_y = int((gaze[0] + 1) * w / 2), int((gaze[1] + 1) * h / 2)
+        plt.scatter(gaze_x, gaze_y, c='red', s=50)
+        plt.title(f"增强版本 {i + 1} 注视点")
+        plt.axis('off')
+
+    plt.tight_layout()
+    plt.savefig('data_augmentation_examples.png', dpi=300)
+    plt.show()
+
+    return augmented_images
+def main():
+    """主函数"""
+    # 示例用法
+    data_dir = "./MPIIGaze"  # 改为实际路径
+
+    # 分析数据集结构
+    analyze_dataset_structure(data_dir)
+
+    # 创建数据集对象
+    from module1_data_preparation import MPIIGazeDataset
+    dataset = MPIIGazeDataset(data_dir, debug=True)
+
+    # 验证路径
+    validate_dataset_paths(dataset)
+
+    # 分析图像质量
+    quality_stats = analyze_image_quality(dataset, num_samples=100)
+
+    # 分析注视点分布
+    gaze_stats = analyze_gaze_distribution(dataset)
+
+    # 分析人员分布
+    person_stats = analyze_person_distribution(dataset)
+
+    # 示例：数据增强可视化
+    augment_and_visualize(dataset, idx=42, num_augmentations=5)
+if __name__ == "__main__":
+
+
+    # 设置随机种子
+    set_seed(42)
+
+    # 获取设备
+    device = get_device()
+
+    # 数据集路径 - 修改为完整路径
+    data_dir = "E:/pythonProject/MPIIGaze"  # 根据您的实际路径调整
+    # 检查数据集结构
+    inspect_dataset(data_dir)
+    # 分析第一个标注文件
+    annotation_dir = os.path.join(data_dir, "Annotation Subset")
+    if os.path.exists(annotation_dir):
+        annotation_files = [f for f in os.listdir(annotation_dir) if f.endswith('.txt')]
+        if annotation_files:
+            explore_annotation_file(os.path.join(annotation_dir, annotation_files[0]))
+    # preprocess_dataset(data_dir, "./MPIIGaze_processed")
+    # 准备数据加载器
+    train_loader, val_loader, test_loader = prepare_data(data_dir)
+
+    # 可视化一些样本
+    visualize_samples(train_loader.dataset.dataset, num_samples=3, save_path="mpiigaze_samples.png")
+    main()
