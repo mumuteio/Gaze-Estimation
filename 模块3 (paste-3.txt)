@@ -1,0 +1,889 @@
+import torch.nn as nn
+import torch.optim as optim
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+import numpy as np
+import time
+import os
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import random
+import math
+import torch
+# 模块3：训练和验证模块
+class GazeLoss(nn.Module):
+    def __init__(self, alpha=0.5, smooth_factor=0.1):
+        super(GazeLoss, self).__init__()
+        self.alpha = alpha
+        self.smooth_factor = smooth_factor
+        self.mse_loss = nn.MSELoss(reduction='mean')
+        self.huber_loss = nn.SmoothL1Loss(beta=0.1)
+        self.cos_similarity = nn.CosineSimilarity(dim=1)
+
+    def forward(self, predictions, targets):
+        # 数据检查
+        if torch.isnan(predictions).any():
+            print("警告: 预测值包含NaN")
+            # 替换NaN为0
+            predictions = torch.where(torch.isnan(predictions), torch.zeros_like(predictions), predictions)
+
+        if torch.isnan(targets).any():
+            print("警告: 目标值包含NaN")
+            # 替换NaN为0
+            targets = torch.where(torch.isnan(targets), torch.zeros_like(targets), targets)
+
+        # 标签平滑
+        if self.smooth_factor > 0:
+            smoothed_targets = targets * (1 - self.smooth_factor) + self.smooth_factor * torch.zeros_like(targets)
+        else:
+            smoothed_targets = targets
+
+        # 回归损失计算
+        try:
+            mse = self.mse_loss(predictions, smoothed_targets)
+            huber = self.huber_loss(predictions, smoothed_targets)
+            regression_loss = 0.7 * mse + 0.3 * huber
+        except Exception as e:
+            print(f"回归损失计算错误: {e}")
+            regression_loss = torch.tensor(0.1, device=predictions.device, requires_grad=True)
+            mse = torch.tensor(0.05, device=predictions.device)
+            huber = torch.tensor(0.05, device=predictions.device)
+
+        # 安全归一化
+        normalized_reg_loss = regression_loss / 100.0  # 减小归一化系数
+
+        # 角度损失计算 - 带有更好的错误处理
+        try:
+            # 确保没有零向量
+            epsilon = 1e-8
+            pred_norm = torch.nn.functional.normalize(predictions + epsilon, p=2, dim=1)
+            target_norm = torch.nn.functional.normalize(smoothed_targets + epsilon, p=2, dim=1)
+
+            # 余弦相似度
+            cos_sim = self.cos_similarity(pred_norm, target_norm)
+            # 更严格的裁剪，避免acos的不稳定边界
+            cos_sim = torch.clamp(cos_sim, -0.98, 0.98)
+            # 计算角度
+            angle_loss = torch.acos(cos_sim) * 180.0 / np.pi
+            angle_loss = torch.mean(angle_loss)
+        except Exception as e:
+            print(f"角度损失计算错误: {e}")
+            angle_loss = torch.tensor(45.0, device=predictions.device)
+
+        # 安全的归一化
+        normalized_angle = angle_loss / 180.0
+
+        # 组合损失
+        combined_loss = (1 - self.alpha) * normalized_reg_loss + self.alpha * normalized_angle
+
+        # 最后检查
+        if torch.isnan(combined_loss) or torch.isinf(combined_loss):
+            print("警告: 最终损失是NaN或Inf")
+            combined_loss = torch.tensor(0.1, device=predictions.device, requires_grad=True)
+            normalized_reg_loss = torch.tensor(0.05, device=predictions.device)
+            angle_loss = torch.tensor(45.0, device=predictions.device)
+
+        return combined_loss, normalized_reg_loss, angle_loss
+def mixup_data(x, y, alpha=0.2):
+    """执行mixup数据增强"""
+    if alpha > 0:
+        lam = np.random.beta(alpha, alpha)
+    else:
+        lam = 1
+
+    batch_size = x.size()[0]
+    index = torch.randperm(batch_size).to(x.device)
+
+    mixed_x = lam * x + (1 - lam) * x[index, :]
+    y_a, y_b = y, y[index]
+    return mixed_x, y_a, y_b, lam
+def mixup_criterion(criterion, pred, y_a, y_b, lam):
+    """应用mixup损失计算"""
+    loss_a, mse_a, angle_a = criterion(pred, y_a)
+    loss_b, mse_b, angle_b = criterion(pred, y_b)
+    mixed_loss = lam * loss_a + (1 - lam) * loss_b
+    mixed_mse = lam * mse_a + (1 - lam) * mse_b
+    mixed_angle = lam * angle_a + (1 - lam) * angle_b
+    return mixed_loss, mixed_mse, mixed_angle
+def train_one_epoch(model, train_loader, optimizer, criterion, device,
+                    grad_accumulation_steps=1, use_mixup=True):
+    model.train()
+    epoch_total_loss = 0
+    epoch_mse_loss = 0
+    epoch_angle_loss = 0
+    processed_batches = 0
+
+    train_pbar = tqdm(train_loader, desc="Training")
+    optimizer.zero_grad()
+
+    for batch_idx, batch in enumerate(train_pbar):
+        images = batch['image'].to(device, dtype=torch.float32)
+        gazes = batch['gaze'].to(device, dtype=torch.float32)
+
+        # 应用 Mixup
+        if use_mixup and random.random() > 0.5:  # 50%的批次使用mixup
+            images, gazes_a, gazes_b, lam = mixup_data(images, gazes)
+            outputs = model(images)
+            loss, mse_loss, angle_loss = mixup_criterion(
+                criterion, outputs, gazes_a, gazes_b, lam)
+        else:
+            outputs = model(images)
+            loss, mse_loss, angle_loss = criterion(outputs, gazes)
+
+        # 缩放损失以适应梯度累积
+        loss = loss / grad_accumulation_steps
+        loss.backward()
+
+        # 梯度累积 - 只在指定步数后更新
+        if (batch_idx + 1) % grad_accumulation_steps == 0:
+            # 梯度裁剪，使用更小的范数上限，避免梯度爆炸
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)  # 从1.0降至0.5
+
+            # 优化器步进
+            optimizer.step()
+            optimizer.zero_grad()
+
+        # 记录损失 (使用原始损失值，不是缩放后的)
+        epoch_total_loss += loss.item() * grad_accumulation_steps
+        epoch_mse_loss += mse_loss.item()
+        epoch_angle_loss += angle_loss.item()
+        processed_batches += 1
+
+        # 更新进度条
+        train_pbar.set_postfix({
+            'loss': loss.item() * grad_accumulation_steps,
+            'mse': mse_loss.item(),
+            'angle': angle_loss.item(),
+            'accum': f"{(batch_idx % grad_accumulation_steps) + 1}/{grad_accumulation_steps}"
+        })
+
+    # 确保最后一个批次的梯度得到应用
+    if (batch_idx + 1) % grad_accumulation_steps != 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        optimizer.zero_grad()
+
+    # 返回平均损失
+    return {
+        'total': epoch_total_loss / max(1, processed_batches),
+        'mse': epoch_mse_loss / max(1, processed_batches),
+        'angle': epoch_angle_loss / max(1, processed_batches)
+    }
+def validate(model, val_loader, criterion, device, compute_metrics=True):
+    """
+    在验证集上评估模型
+
+    参数:
+        model: 模型
+        val_loader: 验证数据加载器
+        criterion: 损失函数
+        device: 运行设备
+        compute_metrics: 是否计算详细指标
+
+    返回:
+        val_loss: 验证损失字典
+        metrics: 各项评估指标
+    """
+    model.eval()
+    val_total_loss = 0
+    val_mse_loss = 0
+    val_angle_loss = 0
+    all_predictions = []
+    all_targets = []
+    processed_batches = 0
+
+    # 使用tqdm显示进度条
+    val_pbar = tqdm(val_loader, desc="Validation")
+
+    with torch.no_grad():
+        for batch in val_pbar:
+            # 获取数据并确保数据类型为float32
+            images = batch['image'].to(device, dtype=torch.float32)
+            gazes = batch['gaze'].to(device, dtype=torch.float32)
+
+            # 前向传播
+            outputs = model(images)
+
+            # 损失计算
+            loss, mse_loss, angle_loss = criterion(outputs, gazes)
+
+            # 记录损失
+            val_total_loss += loss.item()
+            val_mse_loss += mse_loss.item()
+            val_angle_loss += angle_loss.item()
+            processed_batches += 1
+
+            # 保存预测和真实值用于计算指标
+            all_predictions.append(outputs.cpu().numpy())
+            all_targets.append(gazes.cpu().numpy())
+
+            # 更新进度条，显示所有损失
+            val_pbar.set_postfix({
+                'loss': loss.item(),
+                'mse': mse_loss.item(),
+                'angle': angle_loss.item()
+            })
+
+    # 计算平均损失
+    avg_losses = {
+        'total': val_total_loss / max(1, processed_batches),
+        'mse': val_mse_loss / max(1, processed_batches),
+        'angle': val_angle_loss / max(1, processed_batches)
+    }
+
+    # 如果需要计算详细指标
+    metrics = {}
+    if compute_metrics and all_predictions and all_targets:
+        # 将列表转换为数组
+        predictions = np.vstack(all_predictions)
+        targets = np.vstack(all_targets)
+
+        # 计算欧氏距离误差
+        euclidean_distances = np.sqrt(np.sum((predictions - targets) ** 2, axis=1))
+        mean_euclidean = np.mean(euclidean_distances)
+        median_euclidean = np.median(euclidean_distances)
+
+        # 归一化向量以计算角度
+        pred_norm = predictions / (np.linalg.norm(predictions, axis=1, keepdims=True) + 1e-10)
+        target_norm = targets / (np.linalg.norm(targets, axis=1, keepdims=True) + 1e-10)
+
+        # 计算点积
+        dot_products = np.sum(pred_norm * target_norm, axis=1)
+        dot_products = np.clip(dot_products, -1.0, 1.0)  # 避免数值问题
+
+        # 计算角度误差 (单位：度)
+        angles = np.arccos(dot_products) * 180 / np.pi
+        mean_angle_error = np.mean(angles)
+        median_angle_error = np.median(angles)
+
+        # 记录所有指标
+        metrics = {
+            'mean_euclidean_error': mean_euclidean,
+            'median_euclidean_error': median_euclidean,
+            'mean_angle_error': mean_angle_error,
+            'median_angle_error': median_angle_error
+        }
+
+    return avg_losses, metrics
+# 验证模型
+def train_model(model, train_loader, val_loader, criterion, optimizer, scheduler,
+                device, num_epochs=100, patience=20, save_dir='./models',
+                use_amp=True, initial_grad_accum=1, progressive_unfreezing=False):
+    # 创建保存目录
+    os.makedirs(save_dir, exist_ok=True)
+
+    # 使用GradScaler进行混合精度训练
+    scaler = None
+    if use_amp:
+        scaler = torch.amp.GradScaler()
+        print("启用混合精度训练")
+
+    # 训练历史记录
+    history = {
+        'train_loss': [], 'val_loss': [],
+        'train_mse': [], 'val_mse': [],
+        'train_angle': [], 'val_angle': [],
+        'metrics': [], 'time_per_epoch': [],
+        'learning_rates': []
+    }
+
+    # 早停参数
+    best_val_loss = float('inf')
+    early_stop_counter = 0
+
+    for epoch in range(num_epochs):
+        print(f"\nEpoch {epoch + 1}/{num_epochs}")
+        epoch_start_time = time.time()
+
+        # 训练
+        model.train()
+        train_total_loss = 0.0
+        train_mse_loss = 0.0
+        train_angle_loss = 0.0
+        processed_batches = 0
+
+        train_pbar = tqdm(train_loader, desc="Training")
+        for batch_idx, batch in enumerate(train_pbar):
+            # 获取数据
+            images = batch['image'].to(device, dtype=torch.float32)
+            gazes = batch['gaze'].to(device, dtype=torch.float32)
+
+            # 清零梯度
+            optimizer.zero_grad()
+
+            # 前向传播
+            if use_amp:
+                with torch.amp.autocast(device_type='cuda'):
+                    outputs = model(images)
+                    loss, mse_loss, angle_loss = criterion(outputs, gazes)
+
+                # 通过scaler进行反向传播和优化
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                # 普通前向传播和反向传播
+                outputs = model(images)
+                loss, mse_loss, angle_loss = criterion(outputs, gazes)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+
+            # 更新进度条
+            train_pbar.set_postfix({
+                'loss': loss.item(),
+                'mse': mse_loss.item(),
+                'angle': angle_loss.item()
+            })
+
+            # 记录损失
+            train_total_loss += loss.item()
+            train_mse_loss += mse_loss.item()
+            train_angle_loss += angle_loss.item()
+            processed_batches += 1
+
+        # 计算平均训练损失
+        if processed_batches > 0:
+            train_loss = train_total_loss / processed_batches
+            train_mse = train_mse_loss / processed_batches
+            train_angle = train_angle_loss / processed_batches
+        else:
+            train_loss = float('nan')
+            train_mse = float('nan')
+            train_angle = float('nan')
+
+        # 记录训练损失
+        history['train_loss'].append(train_loss)
+        history['train_mse'].append(train_mse)
+        history['train_angle'].append(train_angle)
+
+        # 验证
+        val_losses, metrics = validate(model, val_loader, criterion, device)
+        val_loss = val_losses['total']
+        val_mse = val_losses['mse']
+        val_angle = val_losses['angle']
+
+        # 记录验证损失
+        history['val_loss'].append(val_loss)
+        history['val_mse'].append(val_mse)
+        history['val_angle'].append(val_angle)
+        history['metrics'].append(metrics)
+
+        # 计算耗时
+        epoch_time = time.time() - epoch_start_time
+        history['time_per_epoch'].append(epoch_time)
+
+        # 记录当前学习率
+        current_lr = optimizer.param_groups[0]['lr']
+        history['learning_rates'].append(current_lr)
+
+        # 打印状态
+        print(f"Epoch {epoch + 1}/{num_epochs} - "
+              f"Train Loss: {train_loss:.4f}, "
+              f"Val Loss: {val_loss:.4f}, "
+              f"Train MSE: {train_mse:.4f}, "
+              f"Val MSE: {val_mse:.4f}, "
+              f"Train Angle: {train_angle:.2f}°, "
+              f"Val Angle: {val_angle:.2f}°, "
+              f"LR: {current_lr:.6f}, "
+              f"Time: {epoch_time:.2f}s")
+
+        if metrics:
+            print(f"Mean Euclidean Error: {metrics.get('mean_euclidean_error', float('nan')):.4f}, "
+                  f"Mean Angle Error: {metrics.get('mean_angle_error', float('nan')):.2f}°")
+
+        # 更新学习率
+        if scheduler is not None:
+            if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                scheduler.step(val_loss)
+            else:
+                scheduler.step()
+
+        # 保存模型和早停
+        if not math.isnan(val_loss) and val_loss < best_val_loss:
+            best_val_loss = val_loss
+            early_stop_counter = 0
+
+            # 保存模型
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'val_loss': val_loss,
+                'train_loss': train_loss,
+                'metrics': metrics
+            }, os.path.join(save_dir, 'best_model.pth'))
+            print(f"保存新的最佳模型，验证损失: {val_loss:.4f}")
+        else:
+            early_stop_counter += 1
+            print(f"验证损失未改善，早停计数器: {early_stop_counter}/{patience}")
+
+            if early_stop_counter >= patience:
+                print(f"早停触发，在第 {epoch + 1} 轮停止训练")
+                break
+
+    # 加载最佳模型
+    best_model_path = os.path.join(save_dir, 'best_model.pth')
+    if os.path.exists(best_model_path):
+        checkpoint = torch.load(best_model_path)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        print(f"加载最佳模型，验证损失: {checkpoint['val_loss']:.4f}, 轮次: {checkpoint['epoch'] + 1}")
+
+    return model, history
+# 可视化训练历史
+def plot_training_history(history, save_dir='./plots'):
+    """
+    可视化训练历史
+
+    参数:
+        history: 训练历史记录
+        save_dir: 图表保存目录
+    """
+    os.makedirs(save_dir, exist_ok=True)
+
+    # 设置绘图样式
+    plt.style.use('seaborn-v0_8')
+
+    # 1. 训练和验证总损失
+    plt.figure(figsize=(10, 6))
+    epochs = range(1, len(history['train_loss']) + 1)
+    plt.plot(epochs, history['train_loss'], 'b-', marker='o', markersize=4, label='训练总损失')
+    plt.plot(epochs, history['val_loss'], 'r-', marker='x', markersize=4, label='验证总损失')
+    plt.title('训练与验证总损失', fontsize=15)
+    plt.xlabel('轮次', fontsize=12)
+    plt.ylabel('损失', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, '总损失曲线.png'), dpi=300)
+    plt.close()
+
+    # 2. MSE损失
+    plt.figure(figsize=(10, 6))
+    plt.plot(epochs, history['train_mse'], 'g-', marker='o', markersize=4, label='训练MSE损失')
+    plt.plot(epochs, history['val_mse'], 'm-', marker='x', markersize=4, label='验证MSE损失')
+    plt.title('训练与验证MSE损失', fontsize=15)
+    plt.xlabel('轮次', fontsize=12)
+    plt.ylabel('MSE损失', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, 'MSE损失曲线.png'), dpi=300)
+    plt.close()
+
+    # 3. 角度损失
+    plt.figure(figsize=(10, 6))
+    plt.plot(epochs, history['train_angle'], 'c-', marker='o', markersize=4, label='训练角度损失')
+    plt.plot(epochs, history['val_angle'], 'y-', marker='x', markersize=4, label='验证角度损失')
+    plt.title('训练与验证角度损失', fontsize=15)
+    plt.xlabel('轮次', fontsize=12)
+    plt.ylabel('角度损失 (度)', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.legend(fontsize=12)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, '角度损失曲线.png'), dpi=300)
+    plt.close()
+
+    # 4. 评估指标
+    if history['metrics'] and len(history['metrics']) > 0:
+        # 提取指标
+        mean_euclidean_errors = [m.get('mean_euclidean_error', None) if m else None for m in history['metrics']]
+        mean_angle_errors = [m.get('mean_angle_error', None) if m else None for m in history['metrics']]
+
+        # 过滤None值
+        valid_indices = [i for i, (e, a) in enumerate(zip(mean_euclidean_errors, mean_angle_errors))
+                         if e is not None and a is not None]
+        valid_epochs = [epochs[i] for i in valid_indices]
+        valid_euclidean = [mean_euclidean_errors[i] for i in valid_indices]
+        valid_angle = [mean_angle_errors[i] for i in valid_indices]
+
+        if valid_epochs:
+            # 绘制欧氏距离误差
+            plt.figure(figsize=(10, 6))
+            plt.plot(valid_epochs, valid_euclidean, 'g-', marker='o', markersize=4)
+            plt.title('平均欧氏距离误差', fontsize=15)
+            plt.xlabel('轮次', fontsize=12)
+            plt.ylabel('误差', fontsize=12)
+            plt.grid(True, linestyle='--', alpha=0.7)
+            plt.tight_layout()
+            plt.savefig(os.path.join(save_dir, '欧氏距离误差.png'), dpi=300)
+            plt.close()
+
+            # 绘制角度误差
+            plt.figure(figsize=(10, 6))
+            plt.plot(valid_epochs, valid_angle, 'm-', marker='o', markersize=4)
+            plt.title('平均角度误差 (度)', fontsize=15)
+            plt.xlabel('轮次', fontsize=12)
+            plt.ylabel('角度 (°)', fontsize=12)
+            plt.grid(True, linestyle='--', alpha=0.7)
+            plt.tight_layout()
+            plt.savefig(os.path.join(save_dir, '角度误差.png'), dpi=300)
+            plt.close()
+
+    # 5. 学习率变化
+    plt.figure(figsize=(10, 6))
+    plt.plot(epochs, history['learning_rates'], 'c-', marker='o', markersize=4)
+    plt.title('学习率变化', fontsize=15)
+    plt.xlabel('轮次', fontsize=12)
+    plt.ylabel('学习率', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.yscale('log')  # 使用对数尺度更容易观察学习率变化
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, '学习率变化.png'), dpi=300)
+    plt.close()
+
+    # 6. 每轮训练时间
+    plt.figure(figsize=(10, 6))
+    plt.plot(epochs, history['time_per_epoch'], 'y-', marker='o', markersize=4)
+    plt.title('每轮训练时间', fontsize=15)
+    plt.xlabel('轮次', fontsize=12)
+    plt.ylabel('时间 (秒)', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, '训练时间.png'), dpi=300)
+    plt.close()
+
+    print(f"训练历史可视化图表已保存到 {save_dir}")
+# 设置训练参数
+def get_training_config(model_type='standard'):
+    config = {
+        'model_type': model_type,
+        'in_channels': 1,
+        'batch_size': 16,  # 使用小批量
+        'num_epochs': 100,  # 减少训练轮次
+        'learning_rate': 0.0005,  # 使用小学习率
+        'weight_decay': 0.0002,  # 使用小权重衰减
+        'lr_patience': 8,
+        'early_stop_patience': 30,
+        'loss_alpha': 0.3,  # 降低角度损失权重
+        'loss_smooth_factor': 0.1,
+        'scheduler_type': 'plateau',
+        'save_dir': f'./models/{model_type}',
+        'plot_dir': f'./plots/{model_type}',
+        'use_grad_accumulation': True,  # 禁用梯度累积
+        'initial_grad_accum': 1,
+        'progressive_unfreezing': True,  # 禁用渐进解冻
+        'use_mixup': True,  # 禁用Mixup
+        'use_ensemble': True,  # 禁用模型集成
+        'ensemble_topk': 1,
+        'use_attention': True  # 禁用注意力机制
+    }
+    return config
+def ensemble_predict(models, dataloader, device):
+    """
+    使用模型集成进行预测
+
+    参数:
+        models: 模型列表
+        dataloader: 数据加载器
+        device: 计算设备
+
+    返回:
+        ensemble_outputs: 集成预测结果
+        targets: 真实标签
+    """
+    all_outputs = []
+    all_targets = []
+
+    # 将所有模型设为评估模式
+    for model in models:
+        model.eval()
+
+    with torch.no_grad():
+        for batch in tqdm(dataloader, desc="集成预测"):
+            images = batch['image'].to(device, dtype=torch.float32)
+            gazes = batch['gaze'].to(device, dtype=torch.float32)
+
+            # 收集每个模型的预测
+            batch_predictions = []
+            for model in models:
+                outputs = model(images)
+                batch_predictions.append(outputs)
+
+            # 求平均得到集成预测
+            ensemble_output = torch.mean(torch.stack(batch_predictions), dim=0)
+
+            # 收集结果
+            all_outputs.append(ensemble_output.cpu().numpy())
+            all_targets.append(gazes.cpu().numpy())
+
+    # 合并结果
+    ensemble_outputs = np.vstack(all_outputs)
+    targets = np.vstack(all_targets)
+
+    return ensemble_outputs, targets
+# 在模块3中添加新函数
+def resume_training(checkpoint_path, model, optimizer, device):
+    if not os.path.exists(checkpoint_path):
+        print(f"检查点文件 {checkpoint_path} 不存在")
+        return model, optimizer, 0, float('inf')
+
+    print(f"从检查点 {checkpoint_path} 恢复训练")
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+
+    # 加载模型权重
+    model.load_state_dict(checkpoint['model_state_dict'])
+
+    # 加载优化器状态
+    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+
+    # 确保优化器状态在正确的设备上
+    for state in optimizer.state.values():
+        for k, v in state.items():
+            if isinstance(v, torch.Tensor):
+                state[k] = v.to(device)
+
+    # 获取开始轮次和最佳验证损失
+    start_epoch = checkpoint['epoch'] + 1
+    best_val_loss = checkpoint.get('val_loss', float('inf'))
+
+    print(f"恢复成功，从第 {start_epoch} 轮开始，最佳验证损失: {best_val_loss:.4f}")
+
+    return model, optimizer, start_epoch, best_val_loss
+# 保存最佳N个检查点用于集成
+def save_checkpoint(model, optimizer, val_loss, epoch, save_dir, is_best=False, topk=5):
+    """保存模型检查点，包括topk最佳模型"""
+    state = {
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'val_loss': val_loss
+    }
+
+    # 保存当前检查点
+    checkpoint_path = os.path.join(save_dir, f'checkpoint_epoch_{epoch + 1}.pth')
+    torch.save(state, checkpoint_path)
+
+    # 如果是最佳模型，单独保存
+    if is_best:
+        best_path = os.path.join(save_dir, 'best_model.pth')
+        torch.save(state, best_path)
+
+    # 管理topk检查点
+    checkpoints = [f for f in os.listdir(save_dir) if f.startswith('checkpoint_epoch_')]
+    checkpoints_with_loss = []
+
+    for ckpt in checkpoints:
+        ckpt_path = os.path.join(save_dir, ckpt)
+        try:
+            ckpt_data = torch.load(ckpt_path, map_location='cpu')
+            loss = ckpt_data['val_loss']
+            checkpoints_with_loss.append((ckpt, loss, ckpt_path))
+        except:
+            continue
+
+    # 按验证损失排序
+    checkpoints_with_loss.sort(key=lambda x: x[1])
+
+    # 保留topk检查点，删除其他
+    if len(checkpoints_with_loss) > topk:
+        for _, _, path in checkpoints_with_loss[topk:]:
+            os.remove(path)
+
+    return [path for _, _, path in checkpoints_with_loss[:topk]]
+# 在训练循环结束后添加模型集成
+def ensemble_inference(model_paths, val_loader, device, model_type='standard', in_channels=1):
+    """使用多个模型检查点进行集成推理"""
+    from module2_model_definition import create_model  # 确保导入函数
+    models = []
+
+    # 加载所有模型
+    for path in model_paths:
+        model_state = torch.load(path, map_location=device)
+        # 创建相同架构的新模型实例，使用传递进来的参数而非外部config
+        model = create_model(model_type=model_type, in_channels=in_channels, device=device)
+        model.load_state_dict(model_state['model_state_dict'])
+        model.eval()
+        models.append(model)
+
+    all_predictions = []
+    all_targets = []
+
+    with torch.no_grad():
+        for batch in tqdm(val_loader, desc="集成推理"):
+            images = batch['image'].to(device, dtype=torch.float32)
+            gazes = batch['gaze'].cpu().numpy()
+
+            # 收集每个模型的预测
+            batch_predictions = []
+            for model in models:
+                outputs = model(images)
+                batch_predictions.append(outputs.cpu().numpy())
+
+            # 计算平均预测（简单集成）
+            ensemble_outputs = np.mean(batch_predictions, axis=0)
+
+            all_predictions.append(ensemble_outputs)
+            all_targets.append(gazes)
+
+    # 合并批次
+    predictions = np.vstack(all_predictions)
+    targets = np.vstack(all_targets)
+
+    # 计算集成模型的误差
+    euclidean_errors = np.sqrt(np.sum((predictions - targets) ** 2, axis=1))
+    # 计算角度误差（需要导入angular_error函数）
+    from module4_evaluation_metrics import angular_error
+    angle_errors = angular_error(predictions, targets)
+
+    # 返回集成结果
+    ensemble_metrics = {
+        'mean_euclidean_error': np.mean(euclidean_errors),
+        'mean_angle_error': np.mean(angle_errors),
+        'median_angle_error': np.median(angle_errors)
+    }
+
+    return ensemble_metrics
+def main_train(train_loader, val_loader, device, config):
+    from module2_model_definition import create_model
+
+    # 创建模型
+    model = create_model(
+        model_type=config['model_type'],
+        in_channels=config['in_channels'],
+        device=device
+    )
+    print(f"创建了{config['model_type']}模型，参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
+    # 创建损失函数
+    criterion = GazeLoss(alpha=config['loss_alpha'], smooth_factor=config['loss_smooth_factor'])
+
+    # 创建优化器 - 使用更稳定的优化器设置
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config['learning_rate'],
+        weight_decay=config['weight_decay'],
+        betas=(0.9, 0.999),
+        eps=1e-8  # 增加epsilon以提高稳定性
+    )
+
+    # 创建学习率调度器
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode='min',
+        factor=0.5,
+        patience=config['lr_patience'],
+        verbose=True,
+        min_lr=1e-6
+    )
+
+    # 创建实验目录
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    experiment_dir = os.path.join(config['save_dir'], f"{config['model_type']}_{timestamp}")
+    os.makedirs(experiment_dir, exist_ok=True)
+
+    # 保存配置
+    import json
+    with open(os.path.join(experiment_dir, 'config.json'), 'w') as f:
+        save_config = {k: (str(v) if not isinstance(v, (int, float, str, bool, list, dict)) else v)
+                       for k, v in config.items()}
+        json.dump(save_config, f, indent=4)
+
+    # 训练模型
+    trained_model, history = train_model(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        criterion=criterion,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        device=device,
+        num_epochs=config['num_epochs'],
+        patience=config['early_stop_patience'],
+        save_dir=experiment_dir,
+        progressive_unfreezing=config.get('progressive_unfreezing', False)
+    )
+
+    # 可视化训练历史
+    plot_dir = os.path.join(experiment_dir, 'plots')
+    plot_training_history(history, save_dir=plot_dir)
+
+    # 记录训练完成信息
+    best_metrics = min((loss, epoch) for epoch, loss in enumerate(history['val_loss'])
+                       if not np.isnan(loss))
+    best_epoch = best_metrics[1] + 1
+    best_loss = best_metrics[0]
+
+    summary = (
+        f"训练完成!\n"
+        f"最佳验证损失: {best_loss:.4f} (Epoch {best_epoch}/{len(history['val_loss'])})\n"
+    )
+
+    # 如果有详细指标，添加到摘要
+    best_metric_idx = best_epoch - 1
+    if len(history['metrics']) > best_metric_idx and history['metrics'][best_metric_idx]:
+        metrics = history['metrics'][best_metric_idx]
+        if 'mean_euclidean_error' in metrics:
+            summary += f"平均欧氏距离误差: {metrics['mean_euclidean_error']:.4f}\n"
+        if 'mean_angle_error' in metrics:
+            summary += f"平均角度误差: {metrics['mean_angle_error']:.2f}°\n"
+
+    print(summary)
+
+    # 保存训练摘要
+    with open(os.path.join(experiment_dir, 'training_summary.txt'), 'w') as f:
+        f.write(summary)
+
+    return trained_model, history, experiment_dir
+
+# 添加到module3_training_validation.py末尾
+if __name__ == "__main__":
+    import torch
+    from module1_data_preparation import prepare_data, get_device, set_seed, visualize_predictions
+
+    # 设置随机种子确保可重复性
+    set_seed(42)
+
+    # 获取计算设备
+    device = get_device()
+
+    # 数据集路径 - 修改为实际路径
+    data_dir = "E:/pythonProject/MPIIGaze"  # 请修改为您的实际路径
+
+    # 准备数据
+    print("正在准备数据...")
+    train_loader, val_loader, test_loader = prepare_data(
+        data_dir=data_dir,
+        batch_size=48,
+        val_split=0.2,
+        test_split=0.1,
+        num_workers=4,
+        debug=True
+    )
+
+    # 获取训练配置 - 可以测试不同配置
+    configs = [
+        get_training_config(model_type='light'),  # 轻量级模型
+        # get_training_config(model_type='standard')  # 标准模型 - 取消注释以训练标准模型
+    ]
+
+    # 训练每个配置
+    for config in configs:
+        # 修改一些参数用于快速测试
+        if os.environ.get('QUICK_TEST', '0') == '1':
+            config.update({
+                'num_epochs': 10,
+                'early_stop_patience': 5
+            })
+            print("快速测试模式启用")
+
+        # 开始训练
+        trained_model, history, save_dir = main_train(
+            train_loader=train_loader,
+            val_loader=val_loader,
+            device=device,
+            config=config
+        )
+
+        # 可视化预测结果
+        predictions_path = os.path.join(save_dir, "predictions.png")
+        visualize_predictions(
+            model=trained_model,
+            test_loader=test_loader,
+            device=device,
+            num_samples=5,
+            save_path=predictions_path
+        )
+
+        print(f"训练完成! 模型和结果已保存至: {save_dir}")
