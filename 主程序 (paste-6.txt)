@@ -1,0 +1,253 @@
+import os
+import torch
+import numpy as np
+import random
+import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader
+import argparse
+import time
+from tqdm import tqdm
+
+# 导入自定义模块
+from module1_data_preparation import (
+    set_seed, get_device, MPIIGazeDataset, prepare_data,
+    visualize_samples, analyze_dataset_structure
+)
+from module2_model_definition import create_model, EyeGazeUNet, LightEyeGazeUNet
+from module3_training_validation import (
+    GazeLoss, train_model, validate, plot_training_history,
+    get_training_config, resume_training
+)
+
+# 导入增强版可视化函数
+from enhanced_visualization import (
+    visualize_samples_enhanced,
+    visualize_predictions_enhanced,
+    visualize_attention_maps
+)
+
+
+def main():
+    """主函数"""
+    # 解析命令行参数
+    parser = argparse.ArgumentParser(description='眼睛注视点估计训练程序')
+    parser.add_argument('--data_dir', type=str, default='./MPIIGaze', help='数据集目录路径')
+    parser.add_argument('--model_type', type=str, default='light', choices=['light', 'standard'], help='模型类型')
+    parser.add_argument('--batch_size', type=int, default=16, help='批量大小')
+    parser.add_argument('--epochs', type=int, default=20, help='训练轮次')
+    parser.add_argument('--lr', type=float, default=0.0005, help='学习率')
+    parser.add_argument('--weight_decay', type=float, default=0.0002, help='权重衰减')
+    parser.add_argument('--save_dir', type=str, default='./models', help='模型保存目录')
+    parser.add_argument('--resume', type=str, default=None, help='恢复训练的检查点路径')
+    parser.add_argument('--seed', type=int, default=42, help='随机种子')
+    parser.add_argument('--use_amp', action='store_true', help='使用混合精度训练')
+    parser.add_argument('--debug', action='store_true', help='启用调试模式')
+    parser.add_argument('--visualize_only', action='store_true', help='仅可视化，不训练')
+    parser.add_argument('--checkpoint', type=str, default=None, help='用于可视化的检查点路径')
+    args = parser.parse_args()
+
+    # 设置随机种子
+    set_seed(args.seed)
+
+    # 获取计算设备
+    device = get_device()
+
+    # 分析数据集结构
+    if args.debug:
+        analyze_dataset_structure(args.data_dir)
+
+    # 准备数据加载器
+    print("准备数据加载器...")
+    train_loader, val_loader, test_loader = prepare_data(
+        data_dir=args.data_dir,
+        batch_size=args.batch_size,
+        val_split=0.2,
+        test_split=0.1,
+        num_workers=4,
+        debug=args.debug
+    )
+
+    # 如果只需要可视化，不训练
+    if args.visualize_only:
+        if args.checkpoint is None:
+            print("使用增强版可视化功能查看数据集样本...")
+            visualize_samples_enhanced(
+                train_loader.dataset,
+                num_samples=5,
+                save_path="enhanced_samples.png"
+            )
+            return
+        else:
+            # 加载检查点进行可视化
+            print(f"加载检查点 {args.checkpoint} 进行模型预测可视化...")
+            model = create_model(
+                model_type=args.model_type,
+                in_channels=1,
+                device=device
+            )
+            checkpoint = torch.load(args.checkpoint, map_location=device)
+            model.load_state_dict(checkpoint['model_state_dict'])
+
+            # 可视化预测结果
+            visualize_predictions_enhanced(
+                model=model,
+                test_loader=test_loader,
+                device=device,
+                num_samples=5,
+                save_path="enhanced_predictions.png"
+            )
+
+            # 如果模型支持，可视化注意力图
+            visualize_attention_maps(
+                model=model,
+                test_loader=test_loader,
+                device=device,
+                num_samples=3,
+                save_dir="./attention_maps"
+            )
+            return
+
+    # 获取训练配置
+    config = get_training_config(args.model_type)
+
+    # 使用命令行参数覆盖配置
+    config.update({
+        'num_epochs': args.epochs,
+        'learning_rate': args.lr,
+        'weight_decay': args.weight_decay,
+        'save_dir': args.save_dir,
+        'use_amp': args.use_amp
+    })
+
+    # 创建模型
+    model = create_model(
+        model_type=config['model_type'],
+        in_channels=config['in_channels'],
+        device=device
+    )
+    print(f"创建了{config['model_type']}模型，参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
+    # 创建损失函数
+    criterion = GazeLoss(alpha=config['loss_alpha'], smooth_factor=config['loss_smooth_factor'])
+
+    # 创建优化器
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config['learning_rate'],
+        weight_decay=config['weight_decay'],
+        betas=(0.9, 0.999),
+        eps=1e-8
+    )
+
+    # 创建学习率调度器
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode='min',
+        factor=0.5,
+        patience=config['lr_patience'],
+        verbose=True,
+        min_lr=1e-6
+    )
+
+    # 如果需要恢复训练
+    start_epoch = 0
+    best_val_loss = float('inf')
+    if args.resume:
+        model, optimizer, start_epoch, best_val_loss = resume_training(
+            args.resume, model, optimizer, device
+        )
+
+    # 创建实验目录
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    experiment_dir = os.path.join(config['save_dir'], f"{config['model_type']}_{timestamp}")
+    os.makedirs(experiment_dir, exist_ok=True)
+
+    # 保存配置
+    import json
+    with open(os.path.join(experiment_dir, 'config.json'), 'w') as f:
+        save_config = {k: (str(v) if not isinstance(v, (int, float, str, bool, list, dict)) else v)
+                       for k, v in config.items()}
+        json.dump(save_config, f, indent=4)
+
+    # 可视化一些样本
+    print("使用增强版可视化功能查看训练样本...")
+    sample_vis_path = os.path.join(experiment_dir, "data_samples.png")
+    visualize_samples_enhanced(
+        train_loader.dataset,
+        num_samples=5,
+        save_path=sample_vis_path
+    )
+
+    # 训练模型
+    trained_model, history = train_model(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        criterion=criterion,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        device=device,
+        num_epochs=config['num_epochs'],
+        patience=config['early_stop_patience'],
+        save_dir=experiment_dir,
+        use_amp=config['use_amp'],
+        initial_grad_accum=config['initial_grad_accum'],
+        progressive_unfreezing=config['progressive_unfreezing']
+    )
+
+    # 可视化训练历史
+    plot_dir = os.path.join(experiment_dir, 'plots')
+    plot_training_history(history, save_dir=plot_dir)
+
+    # 使用增强版可视化函数展示预测结果
+    predictions_path = os.path.join(experiment_dir, "enhanced_predictions.png")
+    visualize_predictions_enhanced(
+        model=trained_model,
+        test_loader=test_loader,
+        device=device,
+        num_samples=5,
+        save_path=predictions_path
+    )
+
+    # 如果是标准模型，额外可视化注意力图
+    if config['model_type'] == 'standard':
+        attention_dir = os.path.join(experiment_dir, 'attention_maps')
+        visualize_attention_maps(
+            model=trained_model,
+            test_loader=test_loader,
+            device=device,
+            num_samples=3,
+            save_dir=attention_dir
+        )
+
+    # 记录训练完成信息
+    best_metrics = min((loss, epoch) for epoch, loss in enumerate(history['val_loss'])
+                       if not np.isnan(loss))
+    best_epoch = best_metrics[1] + 1
+    best_loss = best_metrics[0]
+
+    summary = (
+        f"训练完成!\n"
+        f"最佳验证损失: {best_loss:.4f} (Epoch {best_epoch}/{len(history['val_loss'])})\n"
+    )
+
+    # 如果有详细指标，添加到摘要
+    best_metric_idx = best_epoch - 1
+    if len(history['metrics']) > best_metric_idx and history['metrics'][best_metric_idx]:
+        metrics = history['metrics'][best_metric_idx]
+        if 'mean_euclidean_error' in metrics:
+            summary += f"平均欧氏距离误差: {metrics['mean_euclidean_error']:.4f}\n"
+        if 'mean_angle_error' in metrics:
+            summary += f"平均角度误差: {metrics['mean_angle_error']:.2f}°\n"
+
+    print(summary)
+
+    # 保存训练摘要
+    with open(os.path.join(experiment_dir, 'training_summary.txt'), 'w') as f:
+        f.write(summary)
+
+    print(f"所有结果已保存到 {experiment_dir}")
+
+
+if __name__ == "__main__":
+    main()
