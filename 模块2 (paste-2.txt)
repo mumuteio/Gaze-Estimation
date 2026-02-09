@@ -1,0 +1,444 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+# 模块2：模型定义模块
+# 基础卷积块
+class ConvBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, dropout_rate=0.1):
+        super(ConvBlock, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu1 = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.relu2 = nn.ReLU(inplace=True)
+
+        self.dropout = nn.Dropout2d(dropout_rate)
+
+    def forward(self, x):
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu1(x)
+
+        x = self.conv2(x)
+        x = self.bn2(x)
+        x = self.relu2(x)
+
+        x = self.dropout(x)
+        return x
+# 下采样模块
+class DownSample(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(DownSample, self).__init__()
+        self.maxpool = nn.MaxPool2d(kernel_size=2, stride=2)
+        self.conv_block = ConvBlock(in_channels, out_channels)
+
+    def forward(self, x):
+        x = self.maxpool(x)
+        x = self.conv_block(x)
+        return x
+# 上采样模块
+class UpSample(nn.Module):
+    def __init__(self, in_channels, out_channels, bilinear=True):
+        super(UpSample, self).__init__()
+
+        # 双线性插值或转置卷积
+        if bilinear:
+            self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
+        else:
+            self.up = nn.ConvTranspose2d(in_channels // 2, in_channels // 2, kernel_size=2, stride=2)
+
+        self.conv_block = ConvBlock(in_channels, out_channels)
+
+    def forward(self, x1, x2):
+        x1 = self.up(x1)
+
+        # 调整通道和空间大小
+        diff_h = x2.size()[2] - x1.size()[2]
+        diff_w = x2.size()[3] - x1.size()[3]
+
+        # 对x1进行填充以匹配x2的尺寸
+        x1 = F.pad(x1, [diff_w // 2, diff_w - diff_w // 2,
+                        diff_h // 2, diff_h - diff_h // 2])
+
+        # 连接特征图
+        x = torch.cat([x2, x1], dim=1)
+        x = self.conv_block(x)
+
+        return x
+# 注意力模块
+# 注意力模块 - 整合版本
+class AttentionBlock(nn.Module):
+    def __init__(self, F_g=None, F_l=None, F_int=None, kernel_size=7, attention_type='spatial'):
+        """
+        多功能注意力模块
+        参数:
+            F_g: 门控特征通道数
+            F_l: 输入特征通道数
+            F_int: 中间特征通道数
+            kernel_size: 卷积核大小
+            attention_type: 注意力类型，'spatial'或'gating'
+        """
+        super(AttentionBlock, self).__init__()
+        self.attention_type = attention_type
+
+        if attention_type == 'spatial':
+            # 空间注意力实现
+            self.conv = nn.Conv2d(2, 1, kernel_size, padding=kernel_size // 2, bias=False)
+            self.sigmoid = nn.Sigmoid()
+
+        elif attention_type == 'gating':
+            # 门控注意力实现
+            assert F_g is not None and F_l is not None and F_int is not None, "门控注意力需要通道参数"
+            self.W_g = nn.Sequential(
+                nn.Conv2d(F_g, F_int, kernel_size=1, padding=0, bias=True),
+                nn.BatchNorm2d(F_int)
+            )
+
+            self.W_x = nn.Sequential(
+                nn.Conv2d(F_l, F_int, kernel_size=1, padding=0, bias=True),
+                nn.BatchNorm2d(F_int)
+            )
+
+            self.psi = nn.Sequential(
+                nn.Conv2d(F_int, 1, kernel_size=1, padding=0, bias=True),
+                nn.BatchNorm2d(1),
+                nn.Sigmoid()
+            )
+
+            self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x, g=None):
+        """
+        前向传播
+        参数:
+            x: 输入特征
+            g: 门控特征（门控注意力时需要）
+        """
+        if self.attention_type == 'spatial':
+            # 空间注意力
+            max_pool = torch.max(x, dim=1, keepdim=True)[0]
+            avg_pool = torch.mean(x, dim=1, keepdim=True)
+            concat = torch.cat([max_pool, avg_pool], dim=1)
+            attention_map = self.sigmoid(self.conv(concat))
+            return x * attention_map
+
+        elif self.attention_type == 'gating':
+            # 门控注意力
+            g1 = self.W_g(g)
+            x1 = self.W_x(x)
+
+            # 确保尺寸匹配
+            if g1.shape[2:] != x1.shape[2:]:
+                g1 = F.interpolate(g1, size=x1.shape[2:], mode='bilinear', align_corners=True)
+
+            psi = self.relu(g1 + x1)
+            attention_weights = self.psi(psi)
+            return x * attention_weights
+# 通道注意力模块
+class ChannelAttention(nn.Module):
+    def __init__(self, in_channels, reduction_ratio=4):
+        super(ChannelAttention, self).__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+
+        # 共享MLP
+        self.mlp = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels // reduction_ratio, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(in_channels // reduction_ratio, in_channels, 1, bias=False)
+        )
+
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        avg_out = self.mlp(self.avg_pool(x))
+        max_out = self.mlp(self.max_pool(x))
+        out = avg_out + max_out
+        return x * self.sigmoid(out)
+# 修改后的EyeGazeUNet类
+class EyeGazeUNet(nn.Module):
+    def __init__(self, in_channels=1, initial_filters=64, bilinear=True, dropout_rate=0.2):
+        super(EyeGazeUNet, self).__init__()
+        self.use_residual = True
+
+        # 编码器部分
+        self.inc = ConvBlock(in_channels, initial_filters, dropout_rate)
+        self.down1 = DownSample(initial_filters, initial_filters * 2)
+        self.down2 = DownSample(initial_filters * 2, initial_filters * 4)
+        self.down3 = DownSample(initial_filters * 4, initial_filters * 8)
+
+        # 注意力模块
+        self.spatial_attn = AttentionBlock(kernel_size=7, attention_type='spatial')
+        self.channel_attn = ChannelAttention(initial_filters * 8)
+
+        # 瓶颈部分
+        self.bottleneck = ConvBlock(initial_filters * 8, initial_filters * 16, dropout_rate)
+
+        # 门控注意力模块
+        self.attention3 = AttentionBlock(
+            F_g=initial_filters * 16,
+            F_l=initial_filters * 8,
+            F_int=initial_filters * 8,
+            attention_type='gating'
+        )
+        self.attention2 = AttentionBlock(
+            F_g=initial_filters * 8,
+            F_l=initial_filters * 4,
+            F_int=initial_filters * 4,
+            attention_type='gating'
+        )
+        self.attention1 = AttentionBlock(
+            F_g=initial_filters * 4,
+            F_l=initial_filters * 2,
+            F_int=initial_filters * 2,
+            attention_type='gating'
+        )
+
+        # 自注意力模块
+        self.self_attention = nn.MultiheadAttention(
+            embed_dim=initial_filters * 16,
+            num_heads=8,
+            dropout=dropout_rate
+        )
+
+        # 解码器部分
+        self.up3 = UpSample(initial_filters * 16 + initial_filters * 8, initial_filters * 8, bilinear)
+        self.up2 = UpSample(initial_filters * 8 + initial_filters * 4, initial_filters * 4, bilinear)
+        self.up1 = UpSample(initial_filters * 4 + initial_filters * 2, initial_filters * 2, bilinear)
+
+        # 特征提取和回归
+        self.feature_extractor = nn.Sequential(
+            nn.Conv2d(initial_filters * 2, initial_filters, kernel_size=3, padding=1),
+            nn.BatchNorm2d(initial_filters),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 1))
+        )
+
+        self.gaze_regression = nn.Sequential(
+            nn.Linear(initial_filters, 64),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.BatchNorm1d(64),
+            nn.Linear(64, 32),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.Linear(32, 2)
+        )
+        self.adjust_x5 = nn.Conv2d(initial_filters * 16, initial_filters * 8, kernel_size=1)
+        self.adjust_x4 = nn.Conv2d(initial_filters * 8, initial_filters * 4, kernel_size=1)
+        self.adjust_x3 = nn.Conv2d(initial_filters * 4, initial_filters * 2, kernel_size=1)
+
+        # 初始化权重
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d) or isinstance(m, nn.ConvTranspose2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm2d) or isinstance(m, nn.BatchNorm1d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Linear):
+                nn.init.xavier_normal_(m.weight)
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        # 保存输入用于全局残差
+        input_x = x
+
+        # 编码器路径
+        x1 = self.inc(x)
+        x2 = self.down1(x1)
+        x3 = self.down2(x2)
+
+        # 应用空间注意力
+        x3 = self.spatial_attn(x3)
+
+        x4 = self.down3(x3)
+
+        # 应用通道注意力
+        x4 = self.channel_attn(x4)
+
+        # 创建深层特征
+        deep_features = F.adaptive_avg_pool2d(x4, (1, 1))
+
+        # 瓶颈
+        x5 = self.bottleneck(x4)
+
+        # 应用自注意力
+        batch_size, C, H, W = x5.shape
+        x5_flat = x5.reshape(batch_size, C, H * W).permute(2, 0, 1)
+        attn_output, _ = self.self_attention(x5_flat, x5_flat, x5_flat)
+        x5 = attn_output.permute(1, 2, 0).reshape(batch_size, C, H, W)
+
+        # 注意力增强的特征
+        attn3 = self.attention3(x4, x5)
+        attn2 = self.attention2(x3, x4)
+        attn1 = self.attention1(x2, x3)
+
+        # 解码器路径与多尺度特征融合
+        x = self.up3(x5, attn3)
+        resized_x5 = F.interpolate(x5, size=x.shape[2:], mode='bilinear', align_corners=True)
+        x = x + self.adjust_x5(resized_x5) * 0.1
+        x = self.up2(x, attn2)
+        resized_x4 = F.interpolate(x4, size=x.shape[2:], mode='bilinear', align_corners=True)
+        x = x + self.adjust_x4(resized_x4) * 0.1
+        x = self.up1(x, attn1)
+        resized_x3 = F.interpolate(x3, size=x.shape[2:], mode='bilinear', align_corners=True)
+        x = x + self.adjust_x3(resized_x3) * 0.1
+        # 特征提取
+        features = self.feature_extractor(x)
+        # 全局残差连接
+        if self.use_residual:
+            # 处理输入特征
+            input_pooled = F.adaptive_avg_pool2d(input_x, (1, 1))
+            input_channels = input_pooled.size(1)
+            feature_channels = features.size(1)
+
+            # 通道调整
+            if input_channels != feature_channels:
+                input_pooled = F.conv2d(
+                    input_pooled,
+                    torch.ones(feature_channels, input_channels, 1, 1).to(input_pooled.device) / input_channels
+                )
+
+            # 添加残差
+            features = features + 0.1 * input_pooled
+
+            # 深层特征融合
+            if deep_features.size(1) == features.size(1):
+                features = features + 0.1 * deep_features
+
+        # 回归
+        features = features.view(features.size(0), -1)
+        gaze = self.gaze_regression(features)
+
+        return gaze
+# 轻量级UNet模型
+class LightEyeGazeUNet(nn.Module):
+    def __init__(self, in_channels=1, initial_filters=32, dropout_rate=0.2):
+        super(LightEyeGazeUNet, self).__init__()
+        # 添加残差连接
+        self.use_residual = True
+        self.inc = ConvBlock(in_channels, initial_filters, dropout_rate)
+        self.down1 = DownSample(initial_filters, initial_filters * 2)
+        self.down2 = DownSample(initial_filters * 2, initial_filters * 4)
+
+        # 简化的瓶颈
+        self.bottleneck = ConvBlock(initial_filters * 4, initial_filters * 8, dropout_rate)
+
+        # 简化的解码器
+        self.up2 = UpSample(initial_filters * 8 + initial_filters * 4, initial_filters * 4, True)
+        self.up1 = UpSample(initial_filters * 4 + initial_filters * 2, initial_filters * 2, True)
+
+        # 特征提取
+        self.feature_extractor = nn.Sequential(
+            nn.Conv2d(initial_filters * 2, initial_filters, kernel_size=3, padding=1),
+            nn.BatchNorm2d(initial_filters),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 1))
+        )
+        self.gaze_regression = nn.Sequential(
+            nn.Linear(initial_filters, 32),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),  # 从0.2增加到0.3
+            nn.BatchNorm1d(32),  # 添加BatchNorm
+            nn.Linear(32, 2)
+        )
+        # 初始化权重
+        self._initialize_weights()
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d) or isinstance(m, nn.ConvTranspose2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Linear):
+                nn.init.xavier_normal_(m.weight)
+                nn.init.constant_(m.bias, 0)
+    def forward(self, x):
+        # 保存输入用于残差连接
+        input_x = x
+        # 原有的编码器路径...
+        x1 = self.inc(x)
+        x2 = self.down1(x1)
+        x3 = self.down2(x2)
+        # 瓶颈
+        x4 = self.bottleneck(x3)
+        # 解码器路径
+        x = self.up2(x4, x3)
+        x = self.up1(x, x2)
+        # 特征提取
+        features = self.feature_extractor(x)
+        # 添加全局残差连接
+        if self.use_residual and features.size(2) == input_x.size(2) and features.size(3) == input_x.size(3):
+            # 全局平均池化输入图像
+            input_pooled = F.adaptive_avg_pool2d(input_x, (1, 1))
+            # 结合全局特征
+            if input_pooled.size(1) == features.size(1):
+                features = features + 0.1 * input_pooled
+
+        features = features.view(features.size(0), -1)
+        gaze = self.gaze_regression(features)
+
+        return gaze
+# 创建模型
+# 在模块2_model_definition.py中修改模型创建函数
+def create_model(model_type='standard', in_channels=1, device='cuda'):
+    """
+    创建视线估计模型
+
+    参数:
+        model_type: 'standard' 或 'light' 模型类型
+        in_channels: 输入通道数
+        device: 运行设备
+
+    返回:
+        初始化后的模型
+    """
+    if model_type == 'light':
+        model = LightEyeGazeUNet(in_channels=in_channels)
+    else:
+        model = EyeGazeUNet(in_channels=in_channels)
+
+    # 确保模型参数是float32类型
+    model = model.float()
+
+    # 移动模型到指定设备
+    model = model.to(device)
+
+    return model
+# 测试模型
+def test_model():
+    # 创建随机输入
+    batch_size = 4
+    channels = 1
+    height, width = 64, 64
+    x = torch.randn(batch_size, channels, height, width)
+
+    # 测试标准模型
+    model = EyeGazeUNet(in_channels=channels)
+    y = model(x)
+    print(f"标准模型输出形状: {y.shape}")
+
+    # 测试轻量级模型
+    light_model = LightEyeGazeUNet(in_channels=channels)
+    y_light = light_model(x)
+    print(f"轻量级模型输出形状: {y_light.shape}")
+
+    # 打印模型参数量
+    def count_parameters(model):
+        return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    print(f"标准模型参数量: {count_parameters(model):,}")
+    print(f"轻量级模型参数量: {count_parameters(light_model):,}")
+# 主函数
+if __name__ == "__main__":
+    test_model()
