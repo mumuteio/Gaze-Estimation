@@ -1,0 +1,345 @@
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+import cv2
+import random
+from tqdm import tqdm
+import os
+
+
+def visualize_samples_enhanced(dataset, num_samples=5, save_path=None, fig_size=(15, 4)):
+    """
+    增强版数据集样本可视化，展示原始彩色图像
+
+    参数:
+        dataset: 数据集对象
+        num_samples: 要可视化的样本数量
+        save_path: 保存图像的路径（可选）
+        fig_size: 图像尺寸
+    """
+    if isinstance(dataset, torch.utils.data.Subset):
+        dataset_obj = dataset.dataset
+        indices = random.sample(range(len(dataset)), min(num_samples, len(dataset)))
+        indices = [dataset.indices[i] for i in indices]  # 转换为原始数据集的索引
+    else:
+        dataset_obj = dataset
+        indices = random.sample(range(len(dataset)), min(num_samples, len(dataset)))
+
+    plt.figure(figsize=(fig_size[0], fig_size[1] * num_samples))
+    for i, idx in enumerate(indices):
+        sample = dataset_obj[idx]
+        image = sample['image'].squeeze().numpy()  # 灰度图像
+        gaze = sample['gaze'].numpy()
+        person_id = sample['person_id']
+
+        # 获取原始图像路径并加载原始彩色图像
+        image_path = dataset_obj.samples[idx]['image_path']
+        original_image = cv2.imread(image_path)
+        if original_image is not None:
+            # 转换BGR到RGB
+            original_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
+            # 调整大小与预处理后的灰度图像一致
+            original_image = cv2.resize(original_image, (image.shape[1], image.shape[0]))
+        else:
+            # 如果无法加载原始图像，使用灰度图像
+            original_image = np.repeat(image[:, :, np.newaxis], 3, axis=2)
+
+        # 显示原始彩色图像
+        plt.subplot(num_samples, 2, i * 2 + 1)
+        plt.imshow(original_image)
+        plt.title(f"样本 {idx} ({person_id})")
+        plt.axis('off')
+
+        # 在彩色图像上绘制注视点
+        plt.subplot(num_samples, 2, i * 2 + 2)
+        plt.imshow(original_image)
+        # 注视点通常是归一化的坐标，需要转换为像素坐标
+        h, w = original_image.shape[:2]
+        gaze_x, gaze_y = int((gaze[0] + 1) * w / 2), int((gaze[1] + 1) * h / 2)
+        plt.scatter(gaze_x, gaze_y, c='red', s=50)
+        plt.title(f"注视点: ({gaze[0]:.2f}, {gaze[1]:.2f})")
+        plt.axis('off')
+
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=300)
+        print(f"样本可视化已保存到 {save_path}")
+    plt.show()
+
+
+def visualize_predictions_enhanced(model, test_loader, device, num_samples=5, save_path=None, fig_size=(15, 4)):
+    """
+    增强版模型预测结果可视化，使用彩色图像展示
+
+    参数:
+        model: 要评估的模型
+        test_loader: 测试数据加载器
+        device: 运行设备
+        num_samples: 要可视化的样本数量
+        save_path: 保存图像的路径（可选）
+        fig_size: 图像尺寸
+    """
+    model.eval()
+
+    # 随机选择批次
+    batch_idx = random.randint(0, len(test_loader) - 1)
+
+    # 获取数据
+    for i, batch in enumerate(test_loader):
+        if i == batch_idx:
+            images = batch['image'].to(device)
+            gazes = batch['gaze'].to(device)
+            person_ids = batch['person_id']
+
+            # 获取原始图像路径
+            if isinstance(test_loader.dataset, torch.utils.data.Subset):
+                dataset_obj = test_loader.dataset.dataset
+                batch_indices = [test_loader.dataset.indices[idx] for idx in range(batch_idx * test_loader.batch_size,
+                                                                                   min((
+                                                                                                   batch_idx + 1) * test_loader.batch_size,
+                                                                                       len(test_loader.dataset)))]
+            else:
+                dataset_obj = test_loader.dataset
+                batch_indices = list(range(batch_idx * test_loader.batch_size,
+                                           min((batch_idx + 1) * test_loader.batch_size,
+                                               len(test_loader.dataset))))
+
+            # 前向传播
+            with torch.no_grad():
+                outputs = model(images)
+
+            # 检查是否有NaN输出
+            if torch.isnan(outputs).any():
+                print("警告: 模型产生了NaN预测")
+                # 替换NaN为0
+                outputs = torch.where(torch.isnan(outputs), torch.zeros_like(outputs), outputs)
+
+            # 选择样本进行可视化
+            indices = random.sample(range(len(images)), min(num_samples, len(images)))
+
+            plt.figure(figsize=(fig_size[0], fig_size[1] * num_samples))
+
+            for j, idx in enumerate(indices):
+                # 获取灰度图像
+                image = images[idx].squeeze().cpu().numpy()
+                true_gaze = gazes[idx].cpu().numpy()
+                pred_gaze = outputs[idx].cpu().numpy()
+                person_id = person_ids[idx]
+
+                # 加载原始彩色图像
+                batch_sample_idx = batch_indices[idx % len(batch_indices)]
+                image_path = dataset_obj.samples[batch_sample_idx]['image_path']
+                original_image = cv2.imread(image_path)
+
+                if original_image is not None:
+                    # 转换BGR到RGB
+                    original_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
+                    # 调整大小与预处理后的灰度图像一致
+                    original_image = cv2.resize(original_image, (image.shape[1], image.shape[0]))
+                else:
+                    # 如果无法加载原始图像，使用灰度图像
+                    original_image = np.repeat(image[:, :, np.newaxis], 3, axis=2)
+
+                # 检查NaN值
+                if np.isnan(pred_gaze).any():
+                    pred_gaze = np.zeros_like(true_gaze)
+                    print(f"警告: 样本 {idx} 的预测包含NaN，替换为0")
+
+                plt.subplot(num_samples, 2, j * 2 + 1)
+                plt.imshow(original_image)
+                plt.title(f"样本 {idx} ({person_id})")
+                plt.axis('off')
+
+                plt.subplot(num_samples, 2, j * 2 + 2)
+                plt.imshow(original_image)
+
+                # 转换注视点坐标为像素坐标
+                h, w = original_image.shape[:2]
+                true_x, true_y = int((true_gaze[0] + 1) * w / 2), int((true_gaze[1] + 1) * h / 2)
+                pred_x, pred_y = int((pred_gaze[0] + 1) * w / 2), int((pred_gaze[1] + 1) * h / 2)
+
+                # 绘制真实注视点和预测注视点
+                plt.scatter(true_x, true_y, c='green', s=100, label='真实', alpha=0.7, edgecolors='white')
+                plt.scatter(pred_x, pred_y, c='red', s=100, label='预测', alpha=0.7, edgecolors='white')
+
+                # 添加连接线以更好地显示误差
+                plt.plot([true_x, pred_x], [true_y, pred_y], 'y-', alpha=0.5)
+
+                # 计算欧氏距离和角度误差
+                pixel_distance = np.sqrt((true_x - pred_x) ** 2 + (true_y - pred_y) ** 2)
+
+                # 角度误差计算 (归一化向量后计算)
+                true_vec = np.array([true_gaze[0], true_gaze[1]])
+                pred_vec = np.array([pred_gaze[0], pred_gaze[1]])
+
+                # 确保向量不为零
+                if np.linalg.norm(true_vec) > 1e-6 and np.linalg.norm(pred_vec) > 1e-6:
+                    true_vec = true_vec / np.linalg.norm(true_vec)
+                    pred_vec = pred_vec / np.linalg.norm(pred_vec)
+                    dot_product = np.clip(np.dot(true_vec, pred_vec), -1.0, 1.0)
+                    angle_error = np.arccos(dot_product) * 180 / np.pi
+                else:
+                    angle_error = 0.0
+
+                plt.title(f"像素误差: {pixel_distance:.1f}px | 角度误差: {angle_error:.1f}°")
+                plt.legend(loc='upper right', framealpha=0.7)
+                plt.axis('off')
+
+            plt.tight_layout()
+            if save_path:
+                plt.savefig(save_path, dpi=300)
+                print(f"预测可视化已保存到 {save_path}")
+            plt.show()
+            break
+
+
+def visualize_attention_maps(model, test_loader, device, num_samples=3, save_dir=None):
+    """
+    可视化模型的注意力图
+
+    参数:
+        model: 模型（需要支持注意力图可视化）
+        test_loader: 测试数据加载器
+        device: 运行设备
+        num_samples: 要可视化的样本数量
+        save_dir: 保存图像的目录（可选）
+    """
+    # 确保模型支持注意力可视化
+    if not hasattr(model, 'spatial_attn') and not hasattr(model, 'attention3'):
+        print("该模型不支持注意力图可视化")
+        return
+
+    model.eval()
+
+    # 创建保存目录
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+
+    # 获取一个批次的数据
+    batch = next(iter(test_loader))
+    images = batch['image'].to(device)
+
+    # 选择样本
+    indices = random.sample(range(len(images)), min(num_samples, len(images)))
+    selected_images = images[indices]
+
+    # 提取注意力图 (这部分需要根据实际模型结构修改)
+    with torch.no_grad():
+        # 保存原始前向传播方法
+        original_forward = model.forward
+
+        # 注意力图容器
+        attention_maps = {}
+
+        # 钩子函数，用于获取注意力图
+        def get_attention_hook(name):
+            def hook(module, input, output):
+                if isinstance(output, torch.Tensor):
+                    attention_maps[name] = output.detach().cpu()
+                elif isinstance(output, tuple):
+                    attention_maps[name] = output[0].detach().cpu()
+
+            return hook
+
+        # 注册钩子
+        hooks = []
+        if hasattr(model, 'spatial_attn'):
+            hooks.append(model.spatial_attn.register_forward_hook(get_attention_hook('spatial_attn')))
+        if hasattr(model, 'channel_attn'):
+            hooks.append(model.channel_attn.register_forward_hook(get_attention_hook('channel_attn')))
+        if hasattr(model, 'attention3'):
+            hooks.append(model.attention3.register_forward_hook(get_attention_hook('attention3')))
+        if hasattr(model, 'attention2'):
+            hooks.append(model.attention2.register_forward_hook(get_attention_hook('attention2')))
+        if hasattr(model, 'attention1'):
+            hooks.append(model.attention1.register_forward_hook(get_attention_hook('attention1')))
+
+        # 运行模型
+        _ = model(selected_images)
+
+        # 移除钩子
+        for hook in hooks:
+            hook.remove()
+
+        # 可视化每个样本的注意力图
+        for i, idx in enumerate(indices):
+            sample_img = selected_images[i].squeeze().cpu().numpy()
+
+            # 获取原始彩色图像（如果可能）
+            if isinstance(test_loader.dataset, torch.utils.data.Subset):
+                dataset_obj = test_loader.dataset.dataset
+                original_idx = test_loader.dataset.indices[idx]
+            else:
+                dataset_obj = test_loader.dataset
+                original_idx = idx
+
+            image_path = dataset_obj.samples[original_idx]['image_path']
+            original_image = cv2.imread(image_path)
+            if original_image is not None:
+                original_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
+                original_image = cv2.resize(original_image, (sample_img.shape[1], sample_img.shape[0]))
+            else:
+                original_image = np.repeat(sample_img[:, :, np.newaxis], 3, axis=2)
+
+            # 计算要显示的注意力图数量
+            num_attn_maps = len(attention_maps)
+
+            # 创建子图布局
+            fig, axes = plt.subplots(1, num_attn_maps + 1, figsize=(4 * (num_attn_maps + 1), 4))
+
+            # 显示原始图像
+            axes[0].imshow(original_image)
+            axes[0].set_title("原始图像")
+            axes[0].axis('off')
+
+            # 显示各种注意力图
+            for j, (name, attn_map) in enumerate(attention_maps.items()):
+                # 处理不同类型的注意力图
+                if attn_map.dim() >= 4:  # [B, C, H, W]
+                    # 获取当前样本的注意力图
+                    curr_map = attn_map[i]
+
+                    # 对于通道注意力，取平均值
+                    if curr_map.dim() > 2:
+                        curr_map = curr_map.mean(0)  # 通道维度平均
+
+                    # 调整大小以匹配原始图像
+                    if curr_map.shape != sample_img.shape:
+                        curr_map = torch.nn.functional.interpolate(
+                            curr_map.unsqueeze(0).unsqueeze(0),
+                            size=sample_img.shape,
+                            mode='bilinear',
+                            align_corners=False
+                        ).squeeze()
+
+                    # 归一化到[0,1]范围
+                    curr_map = curr_map.numpy()
+                    curr_map = (curr_map - curr_map.min()) / (curr_map.max() - curr_map.min() + 1e-8)
+
+                    # 创建热力图
+                    heatmap = cv2.applyColorMap(np.uint8(255 * curr_map), cv2.COLORMAP_JET)
+                    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
+
+                    # 叠加热力图和原始图像
+                    alpha = 0.4
+                    superimposed = heatmap * alpha + original_image * (1 - alpha)
+                    superimposed = superimposed / superimposed.max() * 255
+                    superimposed = superimposed.astype(np.uint8)
+
+                    # 显示叠加的图像
+                    axes[j + 1].imshow(superimposed)
+                    axes[j + 1].set_title(f"{name} 注意力图")
+                    axes[j + 1].axis('off')
+
+            plt.tight_layout()
+
+            # 保存图像
+            if save_dir:
+                save_path = os.path.join(save_dir, f"attention_maps_sample_{idx}.png")
+                plt.savefig(save_path, dpi=300, bbox_inches='tight')
+                print(f"注意力图已保存到 {save_path}")
+
+            plt.show()
+
+        # 恢复原始前向传播方法
+        model.forward = original_forward
